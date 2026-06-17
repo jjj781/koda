@@ -18,6 +18,7 @@ def main() -> None:
     provider = ClaudeProvider(
         api_key=config["anthropic_api_key"],
         base_url=config.get("anthropic_base_url", ""),
+        model=config.get("model", "claude-3-5-sonnet-20241022"),
     )
     loop = AgentLoop(provider=provider, tools=[], renderer=None)
 
