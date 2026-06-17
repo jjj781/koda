@@ -1,8 +1,36 @@
 """CLI 入口点，argparse 实现。"""
 import argparse
+import asyncio
+from koda.config import load_config
+from koda.llm.claude import ClaudeProvider
+from koda.agent.loop import AgentLoop
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
-    parser.parse_args()
-    print("Koda2 启动中...")
+    args = parser.parse_args()
+
+    config = load_config()
+    if not config["anthropic_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
+        return
+
+    provider = ClaudeProvider(api_key=config["anthropic_api_key"])
+    loop = AgentLoop(provider=provider, tools=[], renderer=None)
+
+    print("Koda2 就绪。输入 'quit' 退出。")
+    while True:
+        try:
+            user_input = input("\n> ")
+        except EOFError:
+            break
+        if user_input.strip() == "quit":
+            break
+        if not user_input.strip():
+            continue
+        response = asyncio.run(loop.run(user_input))
+        print(f"\n{response}")
+
+
+if __name__ == "__main__":
+    main()
