@@ -7,4 +7,5 @@ def load_config() -> dict:
     load_dotenv()
     return {
         "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
+        "anthropic_base_url": os.getenv("ANTHROPIC_BASE_URL", ""),
     }

@@ -5,9 +5,12 @@ from koda.llm.types import Message
 
 
 class ClaudeProvider(AbstractProvider):
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, base_url: str = ""):
         self.api_key = api_key
-        self._client = AsyncAnthropic(api_key=api_key)
+        kwargs = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        self._client = AsyncAnthropic(**kwargs)
 
     async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
         system_parts = []

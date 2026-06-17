@@ -15,7 +15,10 @@ def main() -> None:
         print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
         return
 
-    provider = ClaudeProvider(api_key=config["anthropic_api_key"])
+    provider = ClaudeProvider(
+        api_key=config["anthropic_api_key"],
+        base_url=config.get("anthropic_base_url", ""),
+    )
     loop = AgentLoop(provider=provider, tools=[], renderer=None)
 
     print("Koda2 就绪。输入 'quit' 退出。")
