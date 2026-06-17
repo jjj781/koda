@@ -1,0 +1,2722 @@
+# Koda2 实施计划
+
+> **给执行 Agent 的说明：** 必须使用子技能 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans` 来逐个任务实施本计划。步骤使用 checkbox（`- [ ]`）语法追踪进度。
+
+**目标：** 用 Python 构建一个命令行 AI Coding Agent（Koda2），支持多 LLM provider、核心工具调用、Rich 终端 UI 和多 Agent 编排——分 6 个纵向切片交付。
+
+**架构：** 异步优先的 Agent 循环（`asyncio`），通过 `chat(messages, tools) -> Message` 接口接入可插拔的 LLM Provider。工具以 JSON Schema 定义，通过注册中心路由。终端 UI 用 Rich 渲染。子 Agent 是共享 ToolRegistry 的独立 AgentLoop 实例，以工具调用方式触发。
+
+**技术栈：** Python 3.12+、`anthropic`、`openai`、`rich`、`python-dotenv`、`pytest` + `pytest-asyncio`、`argparse`
+
+---
+
+## 切片 1："Hello Koda"——最小骨架
+
+**涉及文件：** 15 个新文件。项目脚手架 → 配置 → LLM 数据类型 → Provider 基类 → Claude 适配器 → 文本 REPL。
+
+> **注意：** 本切片实现的是单轮对话（每次 `run()` 创建全新消息列表），多轮对话历史在切片 2 的 Task 2.6 中加入。
+
+### 任务 1.1：项目脚手架
+
+**文件：**
+- 新建：`pyproject.toml`
+- 新建：`src/koda/__init__.py`
+- 新建：`src/koda/__main__.py`
+- 新建：`src/koda/cli.py`
+
+- [ ] **步骤 1：编写 `pyproject.toml`**
+
+```toml
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "koda2"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=0.34.0",
+    "openai>=1.50.0",
+    "rich>=13.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+koda = "koda.cli:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+```
+
+- [ ] **步骤 2：编写 `src/koda/__init__.py`**
+
+```python
+"""Koda2 — CLI AI Coding Agent。"""
+```
+
+- [ ] **步骤 3：编写 `src/koda/__main__.py`**
+
+```python
+"""`python -m koda` 的入口点。"""
+from koda.cli import main
+
+main()
+```
+
+- [ ] **步骤 4：编写 `src/koda/cli.py`（骨架）**
+
+```python
+"""CLI 入口点，argparse 实现。"""
+import argparse
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    parser.parse_args()
+    print("Koda2 启动中...")
+```
+
+- [ ] **步骤 5：验证骨架能跑通**
+
+执行：`python -m koda --help`
+预期：打印帮助文本，退出码 0。
+
+执行：`python -c "import koda; print(koda.__doc__)"`
+预期：打印 "Koda2 — CLI AI Coding Agent。"
+
+- [ ] **步骤 6：提交**
+
+```bash
+git add pyproject.toml src/koda/__init__.py src/koda/__main__.py src/koda/cli.py
+git commit -m "feat: 添加项目脚手架，含 pyproject.toml 和入口点"
+```
+
+### 任务 1.2：配置系统
+
+**文件：**
+- 新建：`src/koda/config.py`
+- 新建：`tests/test_config.py`
+- 新建：`.env.example`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_config.py`：
+
+```python
+import os
+from koda.config import load_config
+
+
+def test_load_config_从环境变量读取_api_key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    cfg = load_config()
+    assert cfg["anthropic_api_key"] == "sk-ant-test-key"
+
+
+def test_load_config_key_不存在时返回空字符串(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    cfg = load_config()
+    assert cfg["anthropic_api_key"] == ""
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_config.py -v`
+预期：失败，报 `ModuleNotFoundError: No module named 'koda.config'`
+
+- [ ] **步骤 3：编写 `src/koda/config.py`**
+
+```python
+"""从 .env 和环境变量加载配置。"""
+import os
+from dotenv import load_dotenv
+
+
+def load_config() -> dict:
+    load_dotenv()
+    return {
+        "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
+    }
+```
+
+- [ ] **步骤 4：编写 `.env.example`**
+
+```
+ANTHROPIC_API_KEY=sk-ant-your-key-here
+```
+
+- [ ] **步骤 5：运行测试确认通过**
+
+执行：`pytest tests/test_config.py -v`
+预期：2 PASS
+
+- [ ] **步骤 6：提交**
+
+```bash
+git add src/koda/config.py tests/test_config.py .env.example
+git commit -m "feat: 添加配置加载器，支持 dotenv"
+```
+
+### 任务 1.3：LLM 统一类型
+
+**文件：**
+- 新建：`src/koda/llm/__init__.py`
+- 新建：`src/koda/llm/types.py`
+
+- [ ] **步骤 1：编写 `src/koda/llm/__init__.py`**
+
+```python
+"""LLM provider 抽象层。"""
+```
+
+- [ ] **步骤 2：编写 `src/koda/llm/types.py`**
+
+```python
+"""跨 provider 的统一消息类型。"""
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    args: dict
+
+
+@dataclass
+class ToolResult:
+    tool_call_id: str
+    content: str
+    is_error: bool = False
+
+
+@dataclass
+class Message:
+    role: str  # "user" | "assistant" | "system"
+    content: str | None = None
+    tool_calls: list[ToolCall] | None = None
+    tool_results: list[ToolResult] | None = None
+```
+
+- [ ] **步骤 3：验证导入正常**
+
+执行：`python -c "from koda.llm.types import Message, ToolCall, ToolResult; print('OK')"`
+预期：打印 "OK"
+
+- [ ] **步骤 4：提交**
+
+```bash
+git add src/koda/llm/__init__.py src/koda/llm/types.py
+git commit -m "feat: 添加 LLM 统一类型（Message、ToolCall、ToolResult）"
+```
+
+### 任务 1.4：Provider 抽象基类
+
+**文件：**
+- 新建：`src/koda/llm/base.py`
+- 新建：`tests/test_llm_base.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_llm_base.py`：
+
+```python
+import pytest
+from koda.llm.base import AbstractProvider
+from koda.llm.types import Message
+
+
+def test_不能直接实例化抽象_provider():
+    with pytest.raises(TypeError):
+        AbstractProvider()
+
+
+def test_具体_provider_必须实现_chat_方法():
+    class Incomplete(AbstractProvider):
+        pass
+    with pytest.raises(TypeError):
+        Incomplete()
+
+
+async def test_实现了_chat_的具体_provider_可以正常工作():
+    class Working(AbstractProvider):
+        async def chat(self, messages, tools):
+            return Message(role="assistant", content="hello")
+
+    provider = Working()
+    result = await provider.chat([Message(role="user", content="hi")], tools=[])
+    assert result.role == "assistant"
+    assert result.content == "hello"
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_llm_base.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 3：编写 `src/koda/llm/base.py`**
+
+```python
+"""LLM provider 抽象基类。"""
+from abc import ABC, abstractmethod
+from koda.llm.types import Message
+
+
+class AbstractProvider(ABC):
+    @abstractmethod
+    async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+        """向 LLM 发送消息，返回 assistant Message。"""
+        ...
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_llm_base.py -v`
+预期：3 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/llm/base.py tests/test_llm_base.py
+git commit -m "feat: 添加 AbstractProvider 基类"
+```
+
+### 任务 1.5：Claude Provider 适配器
+
+**文件：**
+- 新建：`src/koda/llm/claude.py`
+- 新建：`tests/test_llm_claude.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_llm_claude.py`：
+
+```python
+import pytest
+from koda.llm.claude import ClaudeProvider
+from koda.llm.types import Message
+
+
+def test_claude_provider_用_api_key_初始化():
+    provider = ClaudeProvider(api_key="sk-ant-test")
+    assert provider.api_key == "sk-ant-test"
+
+
+@pytest.mark.asyncio
+async def test_claude_provider_发送消息并返回响应():
+    provider = ClaudeProvider(api_key="sk-ant-test")
+    messages = [Message(role="user", content="Say hello")]
+    response = await provider.chat(messages, tools=[])
+
+    assert isinstance(response, Message)
+    assert response.role == "assistant"
+    assert response.content is not None
+    assert "hello" in response.content.lower()
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_llm_claude.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 3：编写 `src/koda/llm/claude.py`**
+
+```python
+"""Anthropic Claude provider 适配器。"""
+from anthropic import AsyncAnthropic
+from koda.llm.base import AbstractProvider
+from koda.llm.types import Message
+
+
+class ClaudeProvider(AbstractProvider):
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self._client = AsyncAnthropic(api_key=api_key)
+
+    async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+        system_parts = []
+        user_assistant_msgs = []
+        for m in messages:
+            if m.role == "system":
+                system_parts.append(m.content or "")
+            else:
+                user_assistant_msgs.append({"role": m.role, "content": m.content or ""})
+
+        kwargs = {
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 4096,
+            "messages": user_assistant_msgs,
+        }
+        if system_parts:
+            kwargs["system"] = "\n".join(system_parts)
+        if tools:
+            kwargs["tools"] = tools
+
+        response = await self._client.messages.create(**kwargs)
+        text = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+        return Message(role="assistant", content=text)
+```
+
+- [ ] **步骤 4：运行测试确认通过（需要真实 key，可能会失败）**
+
+执行：`pytest tests/test_llm_claude.py -v`
+预期：`test_claude_provider_initializes_with_api_key` 通过；chat 测试无真实 key 时可以 SKIP。
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/llm/claude.py tests/test_llm_claude.py
+git commit -m "feat: 添加 Claude provider 适配器"
+```
+
+### 任务 1.6：文本 REPL
+
+**文件：**
+- 修改：`src/koda/cli.py`
+- 新建：`src/koda/agent/__init__.py`
+- 新建：`src/koda/agent/loop.py`（最小版本）
+
+- [ ] **步骤 1：编写 `src/koda/agent/__init__.py`**
+
+```python
+"""Agent 循环和子 Agent 编排。"""
+```
+
+- [ ] **步骤 2：更新 `src/koda/cli.py` 为文本 REPL**
+
+```python
+"""CLI 入口点，argparse 实现。"""
+import argparse
+import asyncio
+from koda.config import load_config
+from koda.llm.claude import ClaudeProvider
+from koda.agent.loop import AgentLoop
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    args = parser.parse_args()
+
+    config = load_config()
+    if not config["anthropic_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
+        return
+
+    provider = ClaudeProvider(api_key=config["anthropic_api_key"])
+    loop = AgentLoop(provider=provider, tools=[], renderer=None)
+
+    print("Koda2 就绪。输入 'quit' 退出。")
+    while True:
+        try:
+            user_input = input("\n> ")
+        except EOFError:
+            break
+        if user_input.strip() == "quit":
+            break
+        if not user_input.strip():
+            continue
+        response = asyncio.run(loop.run(user_input))
+        print(f"\n{response}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **步骤 3：编写 `src/koda/agent/loop.py`（最小版本）**
+
+```python
+"""Agent 循环——反复调用 LLM 直到返回纯文本。"""
+from koda.llm.types import Message
+
+
+class AgentLoop:
+    def __init__(self, provider, tools, renderer):
+        self.provider = provider
+        self.tools = tools
+        self.renderer = renderer
+
+    async def run(self, user_input: str) -> str:
+        messages = [Message(role="user", content=user_input)]
+        response = await self.provider.chat(messages, self.tools)
+        return response.content or "（无响应）"
+```
+
+- [ ] **步骤 4：验证文本 REPL 能正常工作**
+
+执行：`python -m koda`（需设置有效的 ANTHROPIC_API_KEY）
+输入："1+1 = ?"
+预期：Claude 回复答案。
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/cli.py src/koda/agent/__init__.py src/koda/agent/loop.py
+git commit -m "feat: 添加文本 REPL 循环，集成 Claude"
+```
+
+---
+
+## 切片 2："Tool Loop"——Agent 核心循环
+
+**涉及文件：** 7 个新建，1 个修改。工具抽象 + 4 个工具 + 完整 Agent 循环。
+
+### 任务 2.1：Tool 基类和注册中心
+
+**文件：**
+- 新建：`src/koda/tools/__init__.py`
+- 新建：`src/koda/tools/base.py`
+- 新建：`tests/test_tools_base.py`
+
+- [ ] **步骤 1：编写 `src/koda/tools/__init__.py`**
+
+```python
+"""工具抽象和核心工具实现。"""
+```
+
+- [ ] **步骤 2：编写会失败的测试**
+
+创建 `tests/test_tools_base.py`：
+
+```python
+import pytest
+from koda.tools.base import Tool, ToolRegistry
+
+
+def test_不能直接实例化抽象_tool():
+    with pytest.raises(TypeError):
+        Tool()
+
+
+def test_具体_tool_必须有_name_和_execute():
+    class BadTool(Tool):
+        pass
+    with pytest.raises(TypeError):
+        BadTool()
+
+
+def test_具体_tool_注册并执行():
+    class HelloTool(Tool):
+        name = "hello"
+        description = "打招呼"
+        parameters = {"type": "object", "properties": {"name": {"type": "string"}}}
+
+        async def execute(self, name="World"):
+            return f"你好, {name}!"
+
+    tool = HelloTool()
+    assert tool.name == "hello"
+    assert tool.description == "打招呼"
+
+
+def test_注册中心注册和路由():
+    class EchoTool(Tool):
+        name = "echo"
+        description = "回显输入"
+        parameters = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+        async def execute(self, text=""):
+            return text
+
+    registry = ToolRegistry()
+    registry.register(EchoTool())
+    tool = registry.route("echo")
+    assert tool.name == "echo"
+
+
+def test_注册中心路由不存在的工具抛出异常():
+    registry = ToolRegistry()
+    with pytest.raises(KeyError):
+        registry.route("nonexistent")
+
+
+def test_注册中心_get_schemas_返回工具定义():
+    class EchoTool(Tool):
+        name = "echo"
+        description = "回显"
+        parameters = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+    registry = ToolRegistry()
+    registry.register(EchoTool())
+    schemas = registry.get_schemas()
+    assert len(schemas) == 1
+    assert schemas[0]["name"] == "echo"
+```
+
+- [ ] **步骤 3：运行测试确认失败**
+
+执行：`pytest tests/test_tools_base.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 4：编写 `src/koda/tools/base.py`**
+
+```python
+"""Tool 基类和注册中心。"""
+from abc import ABC, abstractmethod
+
+
+class Tool(ABC):
+    name: str
+    description: str
+    parameters: dict  # 工具参数的 JSON Schema
+
+    @abstractmethod
+    async def execute(self, **kwargs) -> str:
+        """执行工具，返回结果字符串。"""
+        ...
+
+
+class ToolRegistry:
+    def __init__(self):
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -> None:
+        self._tools[tool.name] = tool
+
+    def route(self, name: str) -> Tool:
+        if name not in self._tools:
+            raise KeyError(f"工具 '{name}' 未注册")
+        return self._tools[name]
+
+    def get_schemas(self) -> list[dict]:
+        schemas = []
+        for tool in self._tools.values():
+            schemas.append({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters,
+            })
+        return schemas
+```
+
+- [ ] **步骤 5：运行测试确认通过**
+
+执行：`pytest tests/test_tools_base.py -v`
+预期：6 PASS
+
+- [ ] **步骤 6：提交**
+
+```bash
+git add src/koda/tools/__init__.py src/koda/tools/base.py tests/test_tools_base.py
+git commit -m "feat: 添加 Tool 基类和 ToolRegistry"
+```
+
+### 任务 2.2：读文件工具
+
+**文件：**
+- 新建：`src/koda/tools/read_file.py`
+- 新建：`tests/test_tools_read_file.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_tools_read_file.py`：
+
+```python
+from koda.tools.read_file import ReadFileTool
+
+
+async def test_read_file_返回文件内容(tmp_path):
+    f = tmp_path / "test.txt"
+    f.write_text("hello world")
+
+    tool = ReadFileTool()
+    result = await tool.execute(path=str(f))
+    assert result == "hello world"
+
+
+async def test_read_file_文件不存在时返回错误():
+    tool = ReadFileTool()
+    result = await tool.execute(path="/does/not/exist.txt")
+    assert "错误" in result or "Error" in result
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_tools_read_file.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 3：编写 `src/koda/tools/read_file.py`**
+
+```python
+"""读文件工具。"""
+from pathlib import Path
+from koda.tools.base import Tool
+
+
+class ReadFileTool(Tool):
+    name = "read_file"
+    description = "读取指定路径的文件内容。"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "要读取的文件路径"}
+        },
+        "required": ["path"],
+    }
+
+    async def execute(self, path: str) -> str:
+        try:
+            return Path(path).read_text(encoding="utf-8")
+        except Exception as e:
+            return f"读取文件出错: {e}"
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_tools_read_file.py -v`
+预期：2 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/tools/read_file.py tests/test_tools_read_file.py
+git commit -m "feat: 添加 read_file 工具"
+```
+
+### 任务 2.3：写文件工具
+
+**文件：**
+- 新建：`src/koda/tools/write_file.py`
+- 新建：`tests/test_tools_write_file.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_tools_write_file.py`：
+
+```python
+from koda.tools.write_file import WriteFileTool
+
+
+async def test_write_file_创建并写入(tmp_path):
+    f = tmp_path / "output.txt"
+    tool = WriteFileTool()
+    result = await tool.execute(path=str(f), content="hello")
+    assert f.read_text() == "hello"
+    assert "OK" in result
+
+
+async def test_write_file_覆盖已有文件(tmp_path):
+    f = tmp_path / "existing.txt"
+    f.write_text("old")
+    tool = WriteFileTool()
+    result = await tool.execute(path=str(f), content="new")
+    assert f.read_text() == "new"
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_tools_write_file.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 3：编写 `src/koda/tools/write_file.py`**
+
+```python
+"""写文件工具。"""
+from pathlib import Path
+from koda.tools.base import Tool
+
+
+class WriteFileTool(Tool):
+    name = "write_file"
+    description = "将内容写入文件，创建或覆盖文件。"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "要写入的文件路径"},
+            "content": {"type": "string", "description": "要写入的内容"},
+        },
+        "required": ["path", "content"],
+    }
+
+    async def execute(self, path: str, content: str) -> str:
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(content, encoding="utf-8")
+            return "OK"
+        except Exception as e:
+            return f"写入文件出错: {e}"
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_tools_write_file.py -v`
+预期：2 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/tools/write_file.py tests/test_tools_write_file.py
+git commit -m "feat: 添加 write_file 工具"
+```
+
+### 任务 2.4：执行命令工具
+
+**文件：**
+- 新建：`src/koda/tools/execute.py`
+- 新建：`tests/test_tools_execute.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_tools_execute.py`：
+
+```python
+import sys
+from koda.tools.execute import ExecuteTool
+
+
+async def test_execute_运行_shell_命令():
+    cmd = "echo hello"
+    tool = ExecuteTool()
+    result = await tool.execute(cmd=cmd)
+    assert "hello" in result.lower()
+
+
+async def test_execute_返回错误输出():
+    tool = ExecuteTool()
+    result = await tool.execute(cmd="nonexistentcommand12345")
+    assert "Error" in result or result.strip() != ""
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_tools_execute.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 3：编写 `src/koda/tools/execute.py`**
+
+```python
+"""Shell 命令执行工具。"""
+import asyncio
+from koda.tools.base import Tool
+
+
+class ExecuteTool(Tool):
+    name = "execute"
+    description = "执行 shell 命令并返回输出。"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "cmd": {"type": "string", "description": "要执行的 shell 命令"}
+        },
+        "required": ["cmd"],
+    }
+
+    async def execute(self, cmd: str) -> str:
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                return f"错误（退出码 {proc.returncode}）: {stderr.decode().strip()}"
+            return stdout.decode().strip() or "OK"
+        except Exception as e:
+            return f"执行命令出错: {e}"
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_tools_execute.py -v`
+预期：2 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/tools/execute.py tests/test_tools_execute.py
+git commit -m "feat: 添加 execute 命令执行工具"
+```
+
+### 任务 2.5：搜索工具（Grep + Glob 合一）
+
+**文件：**
+- 新建：`src/koda/tools/search.py`
+- 新建：`tests/test_tools_search.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_tools_search.py`：
+
+```python
+from koda.tools.search import SearchTool
+
+
+async def test_search_grep_找到匹配(tmp_path):
+    f = tmp_path / "code.py"
+    f.write_text("def hello():\n    pass\n")
+    tool = SearchTool()
+    result = await tool.execute(pattern="def hello", path=str(tmp_path), mode="grep")
+    assert "code.py" in result
+    assert "def hello" in result
+
+
+async def test_search_grep_无匹配(tmp_path):
+    f = tmp_path / "code.py"
+    f.write_text("x = 1\n")
+    tool = SearchTool()
+    result = await tool.execute(pattern="nothinghere", path=str(tmp_path), mode="grep")
+    assert "未找到" in result or "No matches" in result or result == ""
+
+
+async def test_search_glob_找到文件(tmp_path):
+    (tmp_path / "a.py").write_text("x")
+    (tmp_path / "b.js").write_text("y")
+    tool = SearchTool()
+    result = await tool.execute(pattern="*.py", path=str(tmp_path), mode="glob")
+    assert "a.py" in result
+    assert "b.js" not in result
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_tools_search.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 3：编写 `src/koda/tools/search.py`**
+
+```python
+"""搜索工具——按内容 grep 或按文件名 glob。"""
+import re
+from pathlib import Path
+from koda.tools.base import Tool
+
+
+class SearchTool(Tool):
+    name = "search"
+    description = (
+        "在目录中搜索文件。mode='grep' 按正则匹配文件内容，"
+        "mode='glob' 按文件名模式匹配（如 '*.py'、'**/*.ts'）。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "正则（grep）或 glob 模式（glob）"},
+            "path": {"type": "string", "description": "搜索的目录或文件"},
+            "mode": {
+                "type": "string",
+                "enum": ["grep", "glob"],
+                "description": "搜索模式：grep 按内容搜，glob 按文件名搜",
+            },
+        },
+        "required": ["pattern", "path", "mode"],
+    }
+
+    async def execute(self, pattern: str, path: str, mode: str) -> str:
+        try:
+            base = Path(path)
+            if mode == "grep":
+                return self._grep(pattern, base)
+            elif mode == "glob":
+                return self._glob(pattern, base)
+            else:
+                return f"未知模式: {mode}"
+        except Exception as e:
+            return f"搜索出错: {e}"
+
+    def _grep(self, pattern: str, base: Path) -> str:
+        results = []
+        targets = [base] if base.is_file() else list(base.rglob("*"))
+        compiled = re.compile(pattern)
+        for f in targets:
+            if not f.is_file():
+                continue
+            try:
+                for i, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
+                    if compiled.search(line):
+                        results.append(f"{f}:{i}: {line.strip()}")
+            except Exception:
+                continue
+        return "\n".join(results) if results else "未找到匹配。"
+
+    def _glob(self, pattern: str, base: Path) -> str:
+        matches = sorted(base.glob(pattern))
+        rel_matches = [str(m.relative_to(base)) for m in matches if m.is_file()]
+        return "\n".join(rel_matches) if rel_matches else "未找到文件。"
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_tools_search.py -v`
+预期：3 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/tools/search.py tests/test_tools_search.py
+git commit -m "feat: 添加 search 搜索工具（grep + glob 合一）"
+```
+
+### 任务 2.6：完整 Agent 循环 + 工具路由
+
+**文件：**
+- 修改：`src/koda/agent/loop.py`
+- 修改：`src/koda/cli.py`
+- 修改：`src/koda/llm/claude.py`（增加 tool call 解析）
+- 新建：`tests/test_agent_loop.py`
+
+- [ ] **步骤 1：更新 `src/koda/llm/claude.py` 解析 tool call**
+
+```python
+"""Anthropic Claude provider 适配器。"""
+from anthropic import AsyncAnthropic
+from koda.llm.base import AbstractProvider
+from koda.llm.types import Message, ToolCall
+
+
+def _to_anthropic_tool(schema: dict) -> dict:
+    return {
+        "name": schema["name"],
+        "description": schema["description"],
+        "input_schema": schema["input_schema"],
+    }
+
+
+def _from_anthropic_content(content_blocks: list) -> tuple[str | None, list[ToolCall]]:
+    text_parts = []
+    tool_calls = []
+    for block in content_blocks:
+        if block.type == "text":
+            text_parts.append(block.text)
+        elif block.type == "tool_use":
+            tool_calls.append(ToolCall(
+                id=block.id,
+                name=block.name,
+                args=block.input,
+            ))
+    return "".join(text_parts) or None, tool_calls
+
+
+class ClaudeProvider(AbstractProvider):
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self._client = AsyncAnthropic(api_key=api_key)
+
+    async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+        system_parts = []
+        user_assistant_msgs = []
+        for m in messages:
+            if m.role == "system":
+                system_parts.append(m.content or "")
+            elif m.role == "tool_result":
+                user_assistant_msgs.append(self._tool_result_block(m))
+            else:
+                user_assistant_msgs.append({"role": m.role, "content": m.content or ""})
+            if m.tool_calls:
+                user_assistant_msgs.append(self._assistant_with_tools_block(m))
+
+        kwargs = {
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 4096,
+            "messages": user_assistant_msgs,
+        }
+        if system_parts:
+            kwargs["system"] = "\n".join(system_parts)
+        if tools:
+            kwargs["tools"] = [_to_anthropic_tool(t) for t in tools]
+
+        response = await self._client.messages.create(**kwargs)
+        text, tool_calls = _from_anthropic_content(response.content)
+        return Message(role="assistant", content=text, tool_calls=tool_calls or None)
+
+    def _tool_result_block(self, msg: Message) -> dict:
+        result = msg.tool_results[0] if msg.tool_results else None
+        return {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": result.tool_call_id if result else "",
+                "content": result.content if result else "",
+            }],
+        }
+
+    def _assistant_with_tools_block(self, msg: Message) -> dict:
+        return {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.args}
+                        for tc in (msg.tool_calls or [])],
+        }
+```
+
+- [ ] **步骤 2：更新 `src/koda/agent/loop.py` 为完整工具循环**
+
+```python
+"""Agent 循环——反复调用 LLM 直到返回纯文本。"""
+from koda.llm.types import Message, ToolResult
+
+
+class AgentLoop:
+    def __init__(self, provider, tools, renderer):
+        self.provider = provider
+        self.tools = tools
+        self.renderer = renderer
+        self.messages: list[Message] = []
+
+    async def run(self, user_input: str) -> str:
+        self.messages.append(Message(role="user", content=user_input))
+        while True:
+            schemas = self.tools.get_schemas() if self.tools else []
+            response = await self.provider.chat(self.messages, schemas)
+            self.messages.append(response)
+
+            if not response.tool_calls:
+                return response.content or "（无响应）"
+
+            tool_results = []
+            for tc in response.tool_calls:
+                tool = self.tools.route(tc.name)
+                result_text = await tool.execute(**tc.args)
+                tool_results.append(ToolResult(tool_call_id=tc.id, content=result_text))
+
+            self.messages.append(Message(
+                role="tool_result",
+                tool_results=tool_results,
+            ))
+```
+
+- [ ] **步骤 3：更新 `src/koda/cli.py` 注册工具**
+
+```python
+"""CLI 入口点，argparse 实现。"""
+import argparse
+import asyncio
+from koda.config import load_config
+from koda.llm.claude import ClaudeProvider
+from koda.agent.loop import AgentLoop
+from koda.tools.base import ToolRegistry
+from koda.tools.read_file import ReadFileTool
+from koda.tools.write_file import WriteFileTool
+from koda.tools.execute import ExecuteTool
+from koda.tools.search import SearchTool
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    args = parser.parse_args()
+
+    config = load_config()
+    if not config["anthropic_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
+        return
+
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+
+    provider = ClaudeProvider(api_key=config["anthropic_api_key"])
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+
+    print("Koda2 就绪。输入 'quit' 退出。")
+    while True:
+        try:
+            user_input = input("\n> ")
+        except EOFError:
+            break
+        if user_input.strip() == "quit":
+            break
+        if not user_input.strip():
+            continue
+        response = asyncio.run(loop.run(user_input))
+        print(f"\n{response}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **步骤 4：编写集成测试**
+
+创建 `tests/test_agent_loop.py`：
+
+```python
+import pytest
+from koda.llm.types import Message, ToolCall
+from koda.agent.loop import AgentLoop
+
+
+class FakeProvider:
+    """模拟 LLM：先调用工具，再回复文本。"""
+    def __init__(self):
+        self.call_count = 0
+
+    async def chat(self, messages, tools):
+        self.call_count += 1
+        if self.call_count == 1:
+            return Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="1", name="cat", args={"text": "hello"})],
+            )
+        return Message(role="assistant", content="已获取文件，完成。")
+
+
+class FakeTool:
+    name = "cat"
+    description = "打印文本"
+
+    async def execute(self, text=""):
+        return f"CAT: {text}"
+
+
+class FakeRegistry:
+    def get_schemas(self):
+        return [{"name": "cat", "description": "打印文本", "input_schema": {}}]
+
+    def route(self, name):
+        return FakeTool()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_调用工具后回复文本():
+    provider = FakeProvider()
+    tools = FakeRegistry()
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+
+    result = await loop.run("cat hello")
+    assert result == "已获取文件，完成。"
+    assert provider.call_count == 2
+    assert len(loop.messages) == 3  # user, assistant(tool_calls), tool_result
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_无工具调用时直接返回文本():
+    class DirectProvider:
+        async def chat(self, messages, tools):
+            return Message(role="assistant", content="你好！")
+
+    tools = FakeRegistry()
+    loop = AgentLoop(provider=DirectProvider(), tools=tools, renderer=None)
+    result = await loop.run("hi")
+    assert result == "你好！"
+    assert len(loop.messages) == 2  # user, assistant
+```
+
+- [ ] **步骤 5：运行全部测试**
+
+执行：`pytest tests/ -v`
+预期：全部测试通过
+
+- [ ] **步骤 6：提交**
+
+```bash
+git add src/koda/agent/loop.py src/koda/cli.py src/koda/llm/claude.py tests/test_agent_loop.py
+git commit -m "feat: 完成 Agent 循环，含工具路由和 Fake Provider 测试"
+```
+
+---
+
+## 切片 3："Rich UI"——终端美化
+
+**涉及文件：** 3 个新建，1 个修改。
+
+### 任务 3.1：Rich 渲染器
+
+**文件：**
+- 新建：`src/koda/tui/__init__.py`
+- 新建：`src/koda/tui/renderer.py`
+- 新建：`tests/test_tui_renderer.py`
+
+- [ ] **步骤 1：编写 `src/koda/tui/__init__.py`**
+
+```python
+"""基于 Rich 的终端 UI 渲染。"""
+```
+
+- [ ] **步骤 2：编写会失败的测试**
+
+创建 `tests/test_tui_renderer.py`：
+
+```python
+from koda.tui.renderer import RichRenderer
+
+
+def test_renderer_初始化创建_console():
+    renderer = RichRenderer()
+    assert renderer is not None
+
+
+def test_renderer_渲染_markdown():
+    renderer = RichRenderer()
+    result = renderer.render_text("**粗体** 和 *斜体*")
+    assert "粗体" in result
+
+
+def test_renderer_渲染代码块():
+    renderer = RichRenderer()
+    result = renderer.render_text("```python\nprint('hello')\n```")
+    assert "hello" in result
+```
+
+- [ ] **步骤 3：运行测试确认失败**
+
+执行：`pytest tests/test_tui_renderer.py -v`
+预期：失败，报 `ModuleNotFoundError`
+
+- [ ] **步骤 4：编写 `src/koda/tui/renderer.py`**
+
+```python
+"""基于 Rich 的终端渲染器，用于 Agent 输出。"""
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+
+
+class RichRenderer:
+    def __init__(self):
+        self.console = Console()
+
+    def render_text(self, text: str) -> str:
+        """渲染 markdown 文本，返回纯文本备用。"""
+        md = Markdown(text)
+        with self.console.capture() as capture:
+            self.console.print(md)
+        return capture.get().strip()
+
+    def render_tool_call(self, name: str, args: dict) -> None:
+        """显示正在进行的工具调用。"""
+        args_str = ", ".join(f"{k}={v!r}" for k, v in args.items())
+        self.console.print(Panel(f"[bold cyan]{name}[/bold cyan]({args_str})", title="工具调用"))
+
+    def render_tool_result(self, result: str, is_error: bool = False) -> None:
+        """显示工具执行结果。"""
+        style = "red" if is_error else "green"
+        preview = result[:200] + ("..." if len(result) > 200 else "")
+        self.console.print(Panel(preview, title="工具结果", border_style=style))
+
+    def render_status(self, text: str) -> None:
+        """显示状态信息。"""
+        self.console.print(f"[dim]{text}[/dim]")
+```
+
+- [ ] **步骤 5：运行测试确认通过**
+
+执行：`pytest tests/test_tui_renderer.py -v`
+预期：3 PASS
+
+- [ ] **步骤 6：提交**
+
+```bash
+git add src/koda/tui/__init__.py src/koda/tui/renderer.py tests/test_tui_renderer.py
+git commit -m "feat: 添加 Rich 渲染器，支持 markdown、代码和面板"
+```
+
+### 任务 3.2：流式输出
+
+**文件：**
+- 修改：`src/koda/llm/claude.py`（增加流式）
+- 新建：`tests/test_streaming.py`
+
+- [ ] **步骤 1：给 ClaudeProvider 增加流式支持**
+
+在 `src/koda/llm/claude.py` 中添加 `chat_stream` 方法：
+
+```python
+from collections.abc import AsyncIterator
+
+async def chat_stream(self, messages: list[Message], tools: list[dict]) -> AsyncIterator[str]:
+    """从 LLM 流式接收 token。"""
+    system_parts = []
+    user_assistant_msgs = []
+    for m in messages:
+        if m.role == "system":
+            system_parts.append(m.content or "")
+        else:
+            user_assistant_msgs.append({"role": m.role, "content": m.content or ""})
+
+    kwargs = {
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 4096,
+        "messages": user_assistant_msgs,
+    }
+    if system_parts:
+        kwargs["system"] = "\n".join(system_parts)
+    if tools:
+        kwargs["tools"] = [_to_anthropic_tool(t) for t in tools]
+
+    async with self._client.messages.stream(**kwargs) as stream:
+        async for event in stream:
+            if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                yield event.delta.text
+```
+
+- [ ] **步骤 2：将渲染器接入 Agent 循环**
+
+修改 `src/koda/agent/loop.py` 在工具调用时使用渲染器：
+
+```python
+async def run(self, user_input: str) -> str:
+    self.messages.append(Message(role="user", content=user_input))
+    while True:
+        schemas = self.tools.get_schemas() if self.tools else []
+        response = await self.provider.chat(self.messages, schemas)
+        self.messages.append(response)
+
+        if not response.tool_calls:
+            return response.content or "（无响应）"
+
+        tool_results = []
+        for tc in response.tool_calls:
+            if self.renderer:
+                self.renderer.render_tool_call(tc.name, tc.args)
+            tool = self.tools.route(tc.name)
+            result_text = await tool.execute(**tc.args)
+            if self.renderer:
+                self.renderer.render_tool_result(result_text)
+            tool_results.append(ToolResult(tool_call_id=tc.id, content=result_text))
+
+        self.messages.append(Message(
+            role="tool_result",
+            tool_results=tool_results,
+        ))
+```
+
+- [ ] **步骤 3：更新 CLI 传入 RichRenderer**
+
+在 `src/koda/cli.py` 中：
+
+```python
+from koda.tui.renderer import RichRenderer
+
+renderer = RichRenderer()
+loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+```
+
+- [ ] **步骤 4：提交**
+
+```bash
+git add src/koda/llm/claude.py src/koda/agent/loop.py src/koda/cli.py tests/test_streaming.py
+git commit -m "feat: 添加流式输出支持，将 Rich 渲染器接入 CLI"
+```
+
+---
+
+## 切片 4："Multi-Provider"——多 LLM 支持
+
+**涉及文件：** 2 个新建，1 个修改。
+
+### 任务 4.1：OpenAI 适配器
+
+**文件：**
+- 新建：`src/koda/llm/openai.py`
+- 新建：`tests/test_llm_openai.py`
+
+- [ ] **步骤 1：编写会失败的测试**
+
+创建 `tests/test_llm_openai.py`：
+
+```python
+import pytest
+from koda.llm.openai import OpenAIProvider
+from koda.llm.types import Message, ToolCall
+
+
+def test_openai_provider_初始化():
+    provider = OpenAIProvider(api_key="sk-test", base_url="https://api.openai.com/v1")
+    assert provider.api_key == "sk-test"
+
+
+def test_to_openai_messages_转换_tool_calls():
+    from koda.llm.openai import _to_openai_messages
+    msgs = [
+        Message(role="user", content="hi"),
+        Message(role="assistant", content=None, tool_calls=[
+            ToolCall(id="abc", name="read_file", args={"path": "test.py"})
+        ]),
+        Message(role="tool_result", tool_results=[
+            {"tool_call_id": "abc", "content": "文件内容"}
+        ]),
+    ]
+    result = _to_openai_messages(msgs)
+    assert len(result) == 3
+
+
+def test_from_openai_response_解析_tool_calls():
+    from koda.llm.openai import _from_openai_response
+    msg = type("FakeMsg", (), {
+        "content": "Hello",
+        "tool_calls": [
+            type("FakeTC", (), {
+                "id": "t1",
+                "function": type("FakeFunc", (), {"name": "read", "arguments": '{"path": "x"}'})(),
+            })()
+        ],
+    })()
+    result = _from_openai_response(msg)
+    assert result.role == "assistant"
+    assert result.content == "Hello"
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].name == "read"
+```
+
+- [ ] **步骤 2：运行测试确认失败**
+
+执行：`pytest tests/test_llm_openai.py -v`
+预期：失败
+
+- [ ] **步骤 3：编写 `src/koda/llm/openai.py`**
+
+```python
+"""OpenAI provider 适配器。"""
+import json
+from openai import AsyncOpenAI
+from koda.llm.base import AbstractProvider
+from koda.llm.types import Message, ToolCall
+
+
+def _to_openai_messages(messages: list[Message]) -> list[dict]:
+    result = []
+    for m in messages:
+        if m.role == "system":
+            result.append({"role": "system", "content": m.content or ""})
+        elif m.role == "tool_result":
+            for tr in (m.tool_results or []):
+                result.append({
+                    "role": "tool",
+                    "tool_call_id": tr.tool_call_id,
+                    "content": tr.content,
+                })
+        elif m.role == "assistant" and m.tool_calls:
+            result.append({
+                "role": "assistant",
+                "content": m.content,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": json.dumps(tc.args)},
+                    }
+                    for tc in m.tool_calls
+                ],
+            })
+        else:
+            result.append({"role": m.role, "content": m.content or ""})
+    return result
+
+
+def _to_openai_tools(tools: list[dict]) -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["input_schema"],
+            },
+        }
+        for t in tools
+    ]
+
+
+def _from_openai_response(response) -> Message:
+    choice = response.choices[0]
+    msg = choice.message
+    tool_calls = None
+    if msg.tool_calls:
+        tool_calls = [
+            ToolCall(
+                id=tc.id,
+                name=tc.function.name,
+                args=json.loads(tc.function.arguments),
+            )
+            for tc in msg.tool_calls
+        ]
+    return Message(role="assistant", content=msg.content, tool_calls=tool_calls)
+
+
+class OpenAIProvider(AbstractProvider):
+    def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1", model: str = "gpt-4o"):
+        self.api_key = api_key
+        self.model = model
+        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+
+    async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+        kwargs = {
+            "model": self.model,
+            "messages": _to_openai_messages(messages),
+        }
+        if tools:
+            kwargs["tools"] = _to_openai_tools(tools)
+
+        response = await self._client.chat.completions.create(**kwargs)
+        return _from_openai_response(response)
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_llm_openai.py -v`
+预期：3 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/llm/openai.py tests/test_llm_openai.py
+git commit -m "feat: 添加 OpenAI provider 适配器"
+```
+
+### 任务 4.2：ReAct 回退适配器
+
+**文件：**
+- 新建：`src/koda/llm/react.py`
+- 新建：`tests/test_llm_react.py`
+
+- [ ] **步骤 1：编写 `src/koda/llm/react.py`**
+
+```python
+"""ReAct 模式适配器，给不支持原生 tool calling 的模型用。
+
+注入 system prompt，教模型用以下格式输出工具调用：
+<tool_call>{"name": "...", "args": {...}}</tool_call>
+"""
+import json
+import re
+from koda.llm.base import AbstractProvider
+from koda.llm.types import Message, ToolCall
+
+REACT_SYSTEM_PROMPT = """\
+你可以使用工具。要调用工具，请严格按以下格式输出：
+
+<tool_call>
+{"name": "工具名", "args": {"参数1": "值1"}}
+</tool_call>
+
+工具执行结果会返回给你。继续直到任务完成。"""
+
+
+class ReActProvider(AbstractProvider):
+    """包装任何无原生 tool calling 的 provider，加入 ReAct 提示。"""
+
+    def __init__(self, inner_provider: AbstractProvider):
+        self._inner = inner_provider
+
+    async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+        system_msg = REACT_SYSTEM_PROMPT
+        if tools:
+            tool_descs = "\n".join(
+                f"- {t['name']}: {t['description']}" for t in tools
+            )
+            system_msg += f"\n\n可用工具：\n{tool_descs}"
+
+        augmented = [Message(role="system", content=system_msg)] + messages
+        response = await self._inner.chat(augmented, tools=[])
+
+        text = response.content or ""
+        tool_calls = _parse_tool_calls(text)
+
+        if tool_calls:
+            clean_text = _remove_tool_call_blocks(text)
+            return Message(role="assistant", content=clean_text.strip() or None, tool_calls=tool_calls)
+        return response
+
+
+def _parse_tool_calls(text: str) -> list[ToolCall]:
+    pattern = r"<tool_call>\s*(.*?)\s*</tool_call>"
+    matches = re.findall(pattern, text, re.DOTALL)
+    result = []
+    for i, m in enumerate(matches):
+        try:
+            data = json.loads(m)
+            result.append(ToolCall(
+                id=f"react_{i}",
+                name=data["name"],
+                args=data.get("args", {}),
+            ))
+        except json.JSONDecodeError:
+            continue
+    return result
+
+
+def _remove_tool_call_blocks(text: str) -> str:
+    return re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.DOTALL)
+```
+
+- [ ] **步骤 2：编写测试**
+
+创建 `tests/test_llm_react.py`：
+
+```python
+from koda.llm.react import _parse_tool_calls, _remove_tool_call_blocks
+
+
+def test_parse_tool_calls_从文本中提取():
+    text = """让我读一下文件。
+<tool_call>
+{"name": "read_file", "args": {"path": "main.py"}}
+</tool_call>"""
+    calls = _parse_tool_calls(text)
+    assert len(calls) == 1
+    assert calls[0].name == "read_file"
+    assert calls[0].args == {"path": "main.py"}
+
+
+def test_parse_tool_calls_无调用时返回空列表():
+    calls = _parse_tool_calls("只是一段文本，没有工具调用。")
+    assert calls == []
+
+
+def test_remove_tool_call_blocks_去除_xml_块():
+    text = """前面
+<tool_call>
+{"name": "x", "args": {}}
+</tool_call>
+后面"""
+    result = _remove_tool_call_blocks(text)
+    assert "前面" in result
+    assert "后面" in result
+    assert "tool_call" not in result
+```
+
+- [ ] **步骤 3：运行测试确认通过**
+
+执行：`pytest tests/test_llm_react.py -v`
+预期：3 PASS
+
+- [ ] **步骤 4：提交**
+
+```bash
+git add src/koda/llm/react.py tests/test_llm_react.py
+git commit -m "feat: 添加 ReAct 回退适配器，用于无原生 tool calling 的模型"
+```
+
+### 任务 4.3：CLI Provider 切换
+
+**文件：**
+- 修改：`src/koda/cli.py`
+- 修改：`src/koda/config.py`
+
+- [ ] **步骤 1：更新 `src/koda/config.py` 支持多 provider**
+
+```python
+"""从 .env 和环境变量加载配置。"""
+import os
+from dotenv import load_dotenv
+
+
+def load_config() -> dict:
+    load_dotenv()
+    return {
+        "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
+        "openai_api_key": os.getenv("OPENAI_API_KEY", ""),
+        "openai_base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        "provider": os.getenv("KODA_PROVIDER", "claude"),
+        "model": os.getenv("KODA_MODEL", ""),
+    }
+```
+
+- [ ] **步骤 2：更新 `src/koda/cli.py` 支持 provider 选择**
+
+```python
+"""CLI 入口点，argparse 实现。"""
+import argparse
+import asyncio
+from koda.config import load_config
+from koda.llm.claude import ClaudeProvider
+from koda.llm.openai import OpenAIProvider
+from koda.llm.react import ReActProvider
+from koda.agent.loop import AgentLoop
+from koda.tools.base import ToolRegistry
+from koda.tools.read_file import ReadFileTool
+from koda.tools.write_file import WriteFileTool
+from koda.tools.execute import ExecuteTool
+from koda.tools.search import SearchTool
+from koda.tui.renderer import RichRenderer
+
+
+def create_provider(config: dict):
+    provider_name = config["provider"]
+    if provider_name == "openai":
+        return OpenAIProvider(
+            api_key=config["openai_api_key"],
+            base_url=config["openai_base_url"],
+            model=config["model"] or "gpt-4o",
+        )
+    elif provider_name == "local":
+        from koda.llm.openai import OpenAIProvider
+        inner = OpenAIProvider(
+            api_key=config["openai_api_key"] or "not-needed",
+            base_url=config["openai_base_url"],
+            model=config["model"] or "llama-3",
+        )
+        return ReActProvider(inner)
+    else:
+        return ClaudeProvider(api_key=config["anthropic_api_key"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    parser.add_argument("--provider", choices=["claude", "openai", "local"], help="选择 LLM provider")
+    parser.add_argument("--model", help="模型名称覆盖")
+    args = parser.parse_args()
+
+    config = load_config()
+    if args.provider:
+        config["provider"] = args.provider
+    if args.model:
+        config["model"] = args.model
+
+    provider_name = config["provider"]
+    if provider_name == "claude" and not config["anthropic_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
+        return
+    if provider_name in ("openai", "local") and not config["openai_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。")
+        return
+
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+
+    provider = create_provider(config)
+    renderer = RichRenderer()
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+
+    print(f"Koda2 ({provider_name}) 就绪。输入 'quit' 退出。")
+    while True:
+        try:
+            user_input = input("\n> ")
+        except EOFError:
+            break
+        if user_input.strip() == "quit":
+            break
+        if not user_input.strip():
+            continue
+        response = asyncio.run(loop.run(user_input))
+        rendered = renderer.render_text(response)
+        print(f"\n{rendered}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **步骤 3：测试 provider 切换**
+
+执行：`python -m koda --help`
+预期：显示 `--provider` 和 `--model` 选项。
+
+执行：`python -m koda --provider openai`（需设置 key）
+预期：连接 OpenAI。
+
+- [ ] **步骤 4：提交**
+
+```bash
+git add src/koda/cli.py src/koda/config.py
+git commit -m "feat: 添加 --provider claude/openai/local 切换支持"
+```
+
+---
+
+## 切片 5："Sub-Agent"——多 Agent 编排
+
+**涉及文件：** 2 个新建，1 个修改。
+
+### 任务 5.1：子 Agent 生成工具
+
+**文件：**
+- 新建：`src/koda/agent/sub_agent.py`
+- 新建：`src/koda/tools/spawn_agent.py`
+
+- [ ] **步骤 1：编写 `src/koda/agent/sub_agent.py`**
+
+```python
+"""子 Agent——独立的 AgentLoop 实例，用于并行工作。"""
+import asyncio
+from koda.agent.loop import AgentLoop
+
+
+async def run_sub_agent(
+    task: str,
+    provider,
+    tools,
+    renderer,
+) -> str:
+    """创建独立的 Agent 循环并运行到完成。"""
+    sub_loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+    return await sub_loop.run(task)
+```
+
+- [ ] **步骤 2：编写 `src/koda/tools/spawn_agent.py`**
+
+```python
+"""子 Agent 生成工具——为并行任务创建独立的 Agent 循环。"""
+import asyncio
+from koda.tools.base import Tool
+
+
+class SpawnAgentTool(Tool):
+    name = "spawn_agent"
+    description = (
+        "生成一个子 Agent 独立完成一项任务。"
+        "用于并行、独立的子任务。返回执行结果。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "task": {"type": "string", "description": "子 Agent 的任务描述"},
+        },
+        "required": ["task"],
+    }
+
+    def __init__(self, provider, tools, renderer):
+        super().__init__()
+        self._provider = provider
+        self._tools = tools
+        self._renderer = renderer
+
+    async def execute(self, task: str) -> str:
+        from koda.agent.sub_agent import run_sub_agent
+        result = await run_sub_agent(
+            task=task,
+            provider=self._provider,
+            tools=self._tools,
+            renderer=self._renderer,
+        )
+        return result
+```
+
+- [ ] **步骤 3：编写子 Agent 测试**
+
+创建 `tests/test_sub_agent.py`：
+
+```python
+import pytest
+from koda.agent.sub_agent import run_sub_agent
+from koda.llm.types import Message
+
+
+class FakeProvider:
+    async def chat(self, messages, tools):
+        return Message(role="assistant", content=f"已完成: {messages[-1].content}")
+
+
+class FakeRegistry:
+    def get_schemas(self):
+        return []
+    def route(self, name):
+        raise KeyError(name)
+
+
+@pytest.mark.asyncio
+async def test_run_sub_agent_完成任务():
+    provider = FakeProvider()
+    tools = FakeRegistry()
+    result = await run_sub_agent("做任务 X", provider, tools, renderer=None)
+    assert "已完成" in result
+    assert "做任务 X" in result
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_sub_agent.py -v`
+预期：通过
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/agent/sub_agent.py src/koda/tools/spawn_agent.py tests/test_sub_agent.py
+git commit -m "feat: 添加子 Agent 生成工具和执行器"
+```
+
+### 任务 5.2：并行子 Agent 执行
+
+**文件：**
+- 修改：`src/koda/tools/spawn_agent.py`
+
+- [ ] **步骤 1：更新 `SpawnAgentTool` 支持多任务并行**
+
+```python
+"""子 Agent 生成工具——为并行任务创建独立的 Agent 循环。"""
+import asyncio
+from koda.tools.base import Tool
+
+
+class SpawnAgentTool(Tool):
+    name = "spawn_agent"
+    description = (
+        "生成子 Agent 并行独立执行任务。"
+        "传入 'tasks' 列表实现并行执行。每个子 Agent 分别返回结果。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "task": {"type": "string", "description": "单个子 Agent 的任务描述"},
+            "tasks": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "多个并行执行的任务",
+            },
+        },
+        "required": [],
+    }
+
+    def __init__(self, provider, tools, renderer):
+        super().__init__()
+        self._provider = provider
+        self._tools = tools
+        self._renderer = renderer
+
+    async def execute(self, task: str = "", tasks: list[str] | None = None) -> str:
+        from koda.agent.sub_agent import run_sub_agent
+
+        task_list = tasks if tasks else [task] if task else []
+        if not task_list:
+            return "错误：请提供 'task' 或 'tasks' 参数。"
+
+        if len(task_list) == 1:
+            return await run_sub_agent(task_list[0], self._provider, self._tools, self._renderer)
+
+        coros = [
+            run_sub_agent(t, self._provider, self._tools, self._renderer)
+            for t in task_list
+        ]
+        results = await asyncio.gather(*coros, return_exceptions=True)
+
+        output_parts = []
+        for i, r in enumerate(results):
+            if isinstance(r, Exception):
+                output_parts.append(f"[子 Agent {i+1} 错误] {r}")
+            else:
+                output_parts.append(f"[子 Agent {i+1}] {r}")
+        return "\n\n".join(output_parts)
+```
+
+- [ ] **步骤 2：编写并行测试**
+
+创建 `tests/test_spawn_agent.py`：
+
+```python
+import asyncio
+import pytest
+from koda.tools.spawn_agent import SpawnAgentTool
+from koda.llm.types import Message
+
+
+class FakeProvider:
+    async def chat(self, messages, tools):
+        return Message(role="assistant", content=f"完成: {messages[-1].content}")
+
+
+class FakeRegistry:
+    def get_schemas(self):
+        return []
+    def route(self, name):
+        raise KeyError(name)
+
+
+@pytest.mark.asyncio
+async def test_spawn_agent_单个任务():
+    tool = SpawnAgentTool(FakeProvider(), FakeRegistry(), None)
+    result = await tool.execute(task="修复 bug")
+    assert "完成" in result
+
+
+@pytest.mark.asyncio
+async def test_spawn_agent_并行多任务():
+    tool = SpawnAgentTool(FakeProvider(), FakeRegistry(), None)
+    result = await tool.execute(tasks=["任务 A", "任务 B", "任务 C"])
+    assert "子 Agent 1" in result
+    assert "子 Agent 2" in result
+    assert "子 Agent 3" in result
+    assert "完成: 任务 A" in result
+    assert "完成: 任务 B" in result
+```
+
+- [ ] **步骤 3：运行测试确认通过**
+
+执行：`pytest tests/test_spawn_agent.py -v`
+预期：2 PASS
+
+- [ ] **步骤 4：提交**
+
+```bash
+git add src/koda/tools/spawn_agent.py tests/test_spawn_agent.py
+git commit -m "feat: 添加并行子 Agent 执行，基于 asyncio.gather"
+```
+
+---
+
+## 切片 6："Polish"——生产级打磨
+
+**涉及文件：** 2 个新建，4 个修改。
+
+### 任务 6.1：会话历史管理
+
+**文件：**
+- 修改：`src/koda/agent/loop.py`
+
+- [ ] **步骤 1：给 AgentLoop 添加上下文窗口截断**
+
+```python
+"""Agent 循环——反复调用 LLM 直到返回纯文本。"""
+from koda.llm.types import Message, ToolResult
+
+
+class AgentLoop:
+    MAX_MESSAGES = 100
+
+    def __init__(self, provider, tools, renderer):
+        self.provider = provider
+        self.tools = tools
+        self.renderer = renderer
+        self.messages: list[Message] = []
+
+    async def run(self, user_input: str) -> str:
+        self.messages.append(Message(role="user", content=user_input))
+        self._truncate_history()
+
+        while True:
+            schemas = self.tools.get_schemas() if self.tools else []
+            response = await self.provider.chat(self.messages, schemas)
+            self.messages.append(response)
+
+            if not response.tool_calls:
+                return response.content or "（无响应）"
+
+            tool_results = []
+            for tc in response.tool_calls:
+                if self.renderer:
+                    self.renderer.render_tool_call(tc.name, tc.args)
+                try:
+                    tool = self.tools.route(tc.name)
+                    result_text = await tool.execute(**tc.args)
+                except Exception as e:
+                    result_text = f"错误: {e}"
+                if self.renderer:
+                    self.renderer.render_tool_result(result_text, is_error=result_text.startswith("错误"))
+                tool_results.append(ToolResult(tool_call_id=tc.id, content=result_text))
+
+            self.messages.append(Message(
+                role="tool_result",
+                tool_results=tool_results,
+            ))
+            self._truncate_history()
+
+    def _truncate_history(self) -> None:
+        """仅保留最近的消息，确保不超出上下文窗口。"""
+        if len(self.messages) > self.MAX_MESSAGES:
+            self.messages = self.messages[-self.MAX_MESSAGES:]
+```
+
+- [ ] **步骤 2：编写截断测试**
+
+创建 `tests/test_session_history.py`：
+
+```python
+import pytest
+from koda.llm.types import Message
+from koda.agent.loop import AgentLoop
+
+
+class CountingProvider:
+    def __init__(self):
+        self.message_counts = []
+
+    async def chat(self, messages, tools):
+        self.message_counts.append(len(messages))
+        return Message(role="assistant", content="完成")
+
+
+class NoopRegistry:
+    def get_schemas(self):
+        return []
+    def route(self, name):
+        raise KeyError(name)
+
+
+@pytest.mark.asyncio
+async def test_截断保证消息数不超过上限():
+    provider = CountingProvider()
+    tools = NoopRegistry()
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+
+    for i in range(150):
+        await loop.run(f"msg {i}")
+
+    for count in provider.message_counts:
+        assert count <= AgentLoop.MAX_MESSAGES
+```
+
+- [ ] **步骤 3：提交**
+
+```bash
+git add src/koda/agent/loop.py tests/test_session_history.py
+git commit -m "feat: 添加上下文窗口截断（100 条消息上限）"
+```
+
+### 任务 6.2：权限确认系统
+
+**文件：**
+- 新建：`src/koda/tools/permissions.py`
+- 修改：`src/koda/tools/execute.py`
+
+- [ ] **步骤 1：编写 `src/koda/tools/permissions.py`**
+
+```python
+"""危险操作的权限系统。"""
+
+DANGEROUS_PATTERNS = [
+    "rm -rf",
+    "git reset --hard",
+    "git push --force",
+    "DROP",
+    "DELETE FROM",
+    "shutdown",
+    "reboot",
+]
+
+
+def is_dangerous(command: str) -> bool:
+    """检查 shell 命令是否匹配已知危险模式。"""
+    lower = command.lower()
+    for pattern in DANGEROUS_PATTERNS:
+        if pattern.lower() in lower:
+            return True
+    return False
+
+
+def confirm_action(action_description: str) -> bool:
+    """执行前询问用户确认。"""
+    print(f"\n[警告] {action_description}")
+    response = input("确认执行？(y/N): ").strip().lower()
+    return response in ("y", "yes")
+```
+
+- [ ] **步骤 2：修改 ExecuteTool 加入权限检查**
+
+```python
+"""Shell 命令执行工具。"""
+import asyncio
+from koda.tools.base import Tool
+from koda.tools.permissions import is_dangerous, confirm_action
+
+
+class ExecuteTool(Tool):
+    name = "execute"
+    description = "执行 shell 命令并返回输出。"
+    parameters = {
+        "type": "object",
+        "properties": {
+            "cmd": {"type": "string", "description": "要执行的 shell 命令"}
+        },
+        "required": ["cmd"],
+    }
+
+    async def execute(self, cmd: str) -> str:
+        if is_dangerous(cmd):
+            if not confirm_action(f"检测到危险命令: {cmd}"):
+                return "命令已被用户取消。"
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                return f"错误（退出码 {proc.returncode}）: {stderr.decode().strip()}"
+            return stdout.decode().strip() or "OK"
+        except Exception as e:
+            return f"执行命令出错: {e}"
+```
+
+- [ ] **步骤 3：编写测试**
+
+创建 `tests/test_permissions.py`：
+
+```python
+from koda.tools.permissions import is_dangerous
+
+
+def test_detects_dangerous_commands():
+    assert is_dangerous("rm -rf /tmp/*")
+    assert is_dangerous("git push --force origin main")
+    assert is_dangerous("DROP TABLE users")
+
+
+def test_allows_safe_commands():
+    assert not is_dangerous("ls -la")
+    assert not is_dangerous("echo hello")
+    assert not is_dangerous("git status")
+```
+
+- [ ] **步骤 4：运行测试确认通过**
+
+执行：`pytest tests/test_permissions.py -v`
+预期：2 PASS
+
+- [ ] **步骤 5：提交**
+
+```bash
+git add src/koda/tools/permissions.py src/koda/tools/execute.py tests/test_permissions.py
+git commit -m "feat: 添加危险命令检测和用户确认机制"
+```
+
+### 任务 6.3：错误处理与指数退避重试
+
+**文件：**
+- 修改：`src/koda/agent/loop.py`
+
+- [ ] **步骤 1：给 AgentLoop 添加重试逻辑**
+
+```python
+"""Agent 循环，含重试和错误边界。"""
+import asyncio
+from koda.llm.types import Message, ToolResult
+
+
+class AgentLoop:
+    MAX_MESSAGES = 100
+    MAX_RETRIES = 3
+    BASE_DELAY = 1.0
+
+    def __init__(self, provider, tools, renderer):
+        self.provider = provider
+        self.tools = tools
+        self.renderer = renderer
+        self.messages: list[Message] = []
+
+    async def run(self, user_input: str) -> str:
+        self.messages.append(Message(role="user", content=user_input))
+        self._truncate_history()
+
+        while True:
+            schemas = self.tools.get_schemas() if self.tools else []
+
+            response = await self._chat_with_retry(schemas)
+            if response is None:
+                return "错误：多次重试后仍无法从 LLM 获取响应。"
+
+            self.messages.append(response)
+
+            if not response.tool_calls:
+                return response.content or "（无响应）"
+
+            tool_results = []
+            for tc in response.tool_calls:
+                tool_results.append(await self._execute_tool(tc))
+
+            self.messages.append(Message(role="tool_result", tool_results=tool_results))
+            self._truncate_history()
+
+    async def _chat_with_retry(self, schemas: list[dict]) -> Message | None:
+        for attempt in range(self.MAX_RETRIES):
+            try:
+                return await self.provider.chat(self.messages, schemas)
+            except Exception as e:
+                if attempt < self.MAX_RETRIES - 1:
+                    delay = self.BASE_DELAY * (2 ** attempt)
+                    if self.renderer:
+                        self.renderer.render_status(f"LLM 错误: {e}。{delay}s 后重试...")
+                    await asyncio.sleep(delay)
+                else:
+                    if self.renderer:
+                        self.renderer.render_status(f"LLM 错误，已重试 {self.MAX_RETRIES} 次: {e}")
+        return None
+
+    async def _execute_tool(self, tc) -> ToolResult:
+        if self.renderer:
+            self.renderer.render_tool_call(tc.name, tc.args)
+        try:
+            tool = self.tools.route(tc.name)
+            result_text = await tool.execute(**tc.args)
+            is_error = result_text.startswith("错误") or result_text.startswith("Error")
+        except Exception as e:
+            result_text = f"错误: {e}"
+            is_error = True
+        if self.renderer:
+            self.renderer.render_tool_result(result_text, is_error=is_error)
+        return ToolResult(tool_call_id=tc.id, content=result_text, is_error=is_error)
+
+    def _truncate_history(self) -> None:
+        if len(self.messages) > self.MAX_MESSAGES:
+            self.messages = self.messages[-self.MAX_MESSAGES:]
+```
+
+- [ ] **步骤 2：编写重试测试**
+
+```python
+# 添加到 tests/test_agent_loop.py：
+
+@pytest.mark.asyncio
+async def test_agent_loop_错误后重试最终成功():
+    class FailingThenWorkingProvider:
+        def __init__(self):
+            self.attempts = 0
+
+        async def chat(self, messages, tools):
+            self.attempts += 1
+            if self.attempts < 3:
+                raise ConnectionError("临时故障")
+            return Message(role="assistant", content="终于成功了")
+
+    loop = AgentLoop(FailingThenWorkingProvider(), NoopTools(), None)
+    result = await loop.run("test")
+    assert result == "终于成功了"
+
+
+class NoopTools:
+    def get_schemas(self):
+        return []
+    def route(self, name):
+        raise KeyError(name)
+```
+
+- [ ] **步骤 3：运行测试**
+
+执行：`pytest tests/test_agent_loop.py -v`
+预期：全部通过
+
+- [ ] **步骤 4：提交**
+
+```bash
+git add src/koda/agent/loop.py tests/test_agent_loop.py
+git commit -m "feat: 添加指数退避重试和错误边界处理"
+```
+
+### 任务 6.4：CLI 打磨——帮助和参数
+
+**文件：**
+- 修改：`src/koda/cli.py`
+
+- [ ] **步骤 1：完善 CLI 完整帮助文本**
+
+```python
+"""CLI 入口点，argparse 实现。"""
+import argparse
+import asyncio
+import sys
+from koda.config import load_config
+from koda.llm.claude import ClaudeProvider
+from koda.llm.openai import OpenAIProvider
+from koda.llm.react import ReActProvider
+from koda.agent.loop import AgentLoop
+from koda.tools.base import ToolRegistry
+from koda.tools.read_file import ReadFileTool
+from koda.tools.write_file import WriteFileTool
+from koda.tools.execute import ExecuteTool
+from koda.tools.search import SearchTool
+from koda.tools.spawn_agent import SpawnAgentTool
+from koda.tui.renderer import RichRenderer
+
+
+VERSION = "0.1.0"
+
+
+def create_provider(config: dict):
+    provider_name = config["provider"]
+    if provider_name == "openai":
+        return OpenAIProvider(
+            api_key=config["openai_api_key"],
+            base_url=config["openai_base_url"],
+            model=config["model"] or "gpt-4o",
+        )
+    elif provider_name == "local":
+        from koda.llm.openai import OpenAIProvider
+        inner = OpenAIProvider(
+            api_key=config["openai_api_key"] or "not-needed",
+            base_url=config["openai_base_url"],
+            model=config["model"] or "llama-3",
+        )
+        return ReActProvider(inner)
+    else:
+        return ClaudeProvider(api_key=config["anthropic_api_key"])
+
+
+def create_tools(provider, renderer) -> ToolRegistry:
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+    tools.register(SpawnAgentTool(provider=provider, tools=tools, renderer=renderer))
+    return tools
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="koda",
+        description="Koda2 — CLI AI Coding Agent。终端里的 AI 编程助手。",
+        epilog="通过 .env 文件或环境变量设置 API Key。详见文档。",
+    )
+    parser.add_argument("--version", action="version", version=f"Koda2 v{VERSION}")
+    parser.add_argument(
+        "--provider", choices=["claude", "openai", "local"],
+        default=None,
+        help="LLM provider（默认：从 KODA_PROVIDER 环境变量读取，或 'claude'）",
+    )
+    parser.add_argument("--model", default=None, help="模型名称覆盖")
+    parser.add_argument(
+        "-p", "--prompt", default=None,
+        help="单次提示词（非交互模式）",
+    )
+    args = parser.parse_args()
+
+    config = load_config()
+    if args.provider:
+        config["provider"] = args.provider
+    if args.model:
+        config["model"] = args.model
+
+    provider_name = config["provider"]
+    if provider_name == "claude" and not config["anthropic_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。", file=sys.stderr)
+        sys.exit(1)
+    if provider_name in ("openai", "local") and not config["openai_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。", file=sys.stderr)
+        sys.exit(1)
+
+    provider = create_provider(config)
+    renderer = RichRenderer()
+    tools = create_tools(provider, renderer)
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+
+    if args.prompt:
+        response = asyncio.run(loop.run(args.prompt))
+        rendered = renderer.render_text(response)
+        print(rendered)
+        return
+
+    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
+    while True:
+        try:
+            user_input = input("\n> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if user_input.strip() == "quit":
+            break
+        if not user_input.strip():
+            continue
+        try:
+            response = asyncio.run(loop.run(user_input))
+            rendered = renderer.render_text(response)
+            print(f"\n{rendered}")
+        except Exception as e:
+            print(f"\n[错误] {e}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **步骤 2：验证 CLI**
+
+执行：`python -m koda --version`
+预期：`Koda2 v0.1.0`
+
+执行：`python -m koda --help`
+预期：完整帮助文档，包含所有选项
+
+执行：`python -m koda --provider claude -p "1+1 等于几？"`
+预期：单次回复，无 REPL
+
+- [ ] **步骤 3：提交**
+
+```bash
+git add src/koda/cli.py
+git commit -m "feat: 完善 CLI，添加 --version、--prompt、错误处理、帮助文本"
+```
+
+### 任务 6.5：集成测试
+
+**文件：**
+- 新建：`tests/test_integration.py`
+
+- [ ] **步骤 1：编写完整集成测试**
+
+```python
+"""端到端集成测试，使用脚本化 Fake Provider。"""
+import pytest
+from koda.llm.types import Message, ToolCall
+from koda.agent.loop import AgentLoop
+from koda.tools.base import ToolRegistry
+from koda.tools.read_file import ReadFileTool
+from koda.tools.write_file import WriteFileTool
+
+
+class ScriptedProvider:
+    """按预设脚本依次返回响应的 Provider。"""
+    def __init__(self, responses: list[Message]):
+        self.responses = responses
+        self.calls = 0
+
+    async def chat(self, messages, tools):
+        if self.calls >= len(self.responses):
+            return Message(role="assistant", content="我完成了。")
+        resp = self.responses[self.calls]
+        self.calls += 1
+        return resp
+
+
+@pytest.mark.asyncio
+async def test_完整_agent_工作流_读文件_写文件(tmp_path):
+    test_file = tmp_path / "target.py"
+    test_file.write_text("旧内容")
+
+    # 模拟：读文件 → 编辑 → 写文件
+    script = [
+        Message(
+            role="assistant",
+            tool_calls=[ToolCall(id="1", name="read_file", args={"path": str(test_file)})],
+        ),
+        Message(
+            role="assistant",
+            tool_calls=[ToolCall(id="2", name="write_file", args={
+                "path": str(test_file),
+                "content": "新内容",
+            })],
+        ),
+        Message(role="assistant", content="文件更新成功！"),
+    ]
+
+    provider = ScriptedProvider(script)
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+    result = await loop.run("更新 target.py")
+
+    assert result == "文件更新成功！"
+    assert test_file.read_text() == "新内容"
+    assert provider.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_agent_优雅处理工具错误(tmp_path):
+    script = [
+        Message(
+            role="assistant",
+            tool_calls=[ToolCall(id="1", name="read_file", args={"path": str(tmp_path / "missing.txt")})],
+        ),
+        Message(role="assistant", content="文件未找到，我会处理的。"),
+    ]
+
+    provider = ScriptedProvider(script)
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+    result = await loop.run("读取 missing.txt")
+
+    assert "文件未找到" in result
+```
+
+- [ ] **步骤 2：运行集成测试**
+
+执行：`pytest tests/test_integration.py -v`
+预期：2 PASS
+
+- [ ] **步骤 3：提交**
+
+```bash
+git add tests/test_integration.py
+git commit -m "test: 添加端到端集成测试，使用脚本化 Provider"
+```
+
+### 任务 6.6：最终验证
+
+- [ ] **步骤 1：运行完整测试套件**
+
+执行：`pytest tests/ -v`
+预期：全部测试通过（共 44+ 个测试）
+
+- [ ] **步骤 2：运行类型检查**
+
+执行：`pip install mypy && mypy src/koda/ --ignore-missing-imports`
+预期：无类型错误
+
+- [ ] **步骤 3：手动冒烟测试**
+
+执行：`python -m koda --version`
+执行：`python -m koda --prompt "用 execute 工具列出当前目录的文件"`（需设置有效的 ANTHROPIC_API_KEY）
+预期：Agent 使用 execute 工具运行 `ls` 并返回结果。
+
+- [ ] **步骤 4：最终提交**
+
+```bash
+git add -A
+git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
+```
+
+---
+
+## 测试覆盖汇总
+
+| 模块 | 测试文件 | 测试数 |
+|------|----------|--------|
+| config | `tests/test_config.py` | 2 |
+| llm/base | `tests/test_llm_base.py` | 3 |
+| llm/claude | `tests/test_llm_claude.py` | 2 |
+| llm/openai | `tests/test_llm_openai.py` | 3 |
+| llm/react | `tests/test_llm_react.py` | 3 |
+| tools/base | `tests/test_tools_base.py` | 6 |
+| tools/read_file | `tests/test_tools_read_file.py` | 2 |
+| tools/write_file | `tests/test_tools_write_file.py` | 2 |
+| tools/execute | `tests/test_tools_execute.py` | 2 |
+| tools/search | `tests/test_tools_search.py` | 3 |
+| agent/loop | `tests/test_agent_loop.py` | 4 |
+| agent/sub_agent | `tests/test_sub_agent.py` | 1 |
+| tools/spawn_agent | `tests/test_spawn_agent.py` | 2 |
+| tui/renderer | `tests/test_tui_renderer.py` | 3 |
+| streaming | `tests/test_streaming.py` | 1 |
+| permissions | `tests/test_permissions.py` | 2 |
+| session history | `tests/test_session_history.py` | 1 |
+| integration | `tests/test_integration.py` | 2 |
+| **合计** | | **44** |
+
+---
+
+## 依赖关系图
+
+```
+切片 1（骨架）────────────────────────────────────────────────────►
+  任务 1.1（脚手架）
+    └─► 任务 1.2（配置）
+          └─► 任务 1.3（LLM 类型）
+                └─► 任务 1.4（抽象 Provider）
+                      └─► 任务 1.5（Claude 适配器）
+                            └─► 任务 1.6（文本 REPL）
+
+切片 2（工具循环）────────────────────────────────────────────────►
+  任务 2.1（Tool 基类 + 注册中心）
+    ├─► 任务 2.2（read_file）
+    ├─► 任务 2.3（write_file）
+    ├─► 任务 2.4（execute）
+    ├─► 任务 2.5（search）
+    └─► 任务 2.6（完整 Agent 循环）← 依赖以上全部
+
+切片 3（Rich UI）─────────────────────────────────────────────────►
+  任务 3.1（渲染器）
+    └─► 任务 3.2（流式 + 接入循环）
+
+切片 4（多 Provider）─────────────────────────────────────────────►
+  任务 4.1（OpenAI 适配器）
+    └─► 任务 4.2（ReAct 适配器）
+          └─► 任务 4.3（CLI 切换）
+
+切片 5（子 Agent）────────────────────────────────────────────────►
+  任务 5.1（sub_agent + spawn_agent 工具）
+    └─► 任务 5.2（并行执行）
+
+切片 6（打磨）────────────────────────────────────────────────────►
+  任务 6.1（会话历史）
+  任务 6.2（权限系统）
+  任务 6.3（错误处理 + 重试）
+  任务 6.4（CLI 打磨）
+  任务 6.5（集成测试）
+  任务 6.6（最终验证）
+```
+
+同一行内的任务（如 2.2/2.3/2.4/2.5）可并行执行。每个任务内部严格按 TDD 顺序：测试 → 失败 → 实现 → 通过 → 提交。
