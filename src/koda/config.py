@@ -1,0 +1,10 @@
+"""从 .env 和环境变量加载配置。"""
+import os
+from dotenv import load_dotenv
+
+
+def load_config() -> dict:
+    load_dotenv()
+    return {
+        "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
+    }
