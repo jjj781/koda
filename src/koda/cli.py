@@ -9,6 +9,7 @@ from koda.tools.read_file import ReadFileTool
 from koda.tools.write_file import WriteFileTool
 from koda.tools.execute import ExecuteTool
 from koda.tools.search import SearchTool
+from koda.tui.renderer import RichRenderer
 
 
 def main() -> None:
@@ -31,7 +32,8 @@ def main() -> None:
         base_url=config.get("anthropic_base_url", ""),
         model=config.get("model", "claude-3-5-sonnet-20241022"),
     )
-    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+    renderer = RichRenderer()
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
 
     print("Koda2 就绪。输入 'quit' 退出。")
     while True:
@@ -44,7 +46,11 @@ def main() -> None:
         if not user_input.strip():
             continue
         response = asyncio.run(loop.run(user_input))
-        print(f"\n{response}")
+        # 流式输出已实时打印 token，非流式路径（回退）由下方输出
+        if response:
+            print(f"\n{response}")
+        else:
+            print()
 
 
 if __name__ == "__main__":
