@@ -189,3 +189,50 @@ def test_stream_live_跨_token_粗体():
     assert "开始" in output
     assert "\033[1m跨越\033[22m" in output
     assert "结束" in output
+
+
+def test_stream_live_二级标题用_ansi_粗体渲染():
+    renderer = RichRenderer()
+    captured = io.StringIO()
+    old_stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        with renderer.stream_live() as add_token:
+            add_token("## 标题文本\n")
+    finally:
+        sys.stdout = old_stdout
+    output = captured.getvalue()
+    assert "\033[1m标题文本\033[22m" in output
+    assert "##" not in output  # 标记符被剥离
+
+
+def test_stream_live_标题后接正文():
+    renderer = RichRenderer()
+    captured = io.StringIO()
+    old_stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        with renderer.stream_live() as add_token:
+            add_token("### 概述\n正文内容")
+    finally:
+        sys.stdout = old_stdout
+    output = captured.getvalue()
+    assert "\033[1m概述\033[22m" in output
+    assert "正文内容" in output
+
+
+def test_stream_live_跨_token_标题():
+    """标题文本跨 token 到达时，闭合后正确渲染。"""
+    renderer = RichRenderer()
+    captured = io.StringIO()
+    old_stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        with renderer.stream_live() as add_token:
+            add_token("# 标")
+            add_token("题\n后续")
+    finally:
+        sys.stdout = old_stdout
+    output = captured.getvalue()
+    assert "\033[1m标题\033[22m" in output
+    assert "后续" in output

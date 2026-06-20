@@ -117,14 +117,7 @@ class _IncRenderer:
         if not self._buffer:
             return
 
-        # 1) 粗体 **...**
-        m = re.match(r"\*\*(.+?)\*\*", self._buffer)
-        if m:
-            _write(f"{ANSI_BOLD}{m[1]}{ANSI_BOLD_OFF}")
-            self._buffer = self._buffer[m.end():]
-            return
-
-        # 2) 代码块 ```lang\n...\n```
+        # 1) 代码块 ```lang\n...\n```
         m = re.match(r"```(\w*)\n(.*?)\n```", self._buffer, re.DOTALL)
         if m:
             lang = m[1] or "text"
@@ -133,21 +126,36 @@ class _IncRenderer:
             self._buffer = self._buffer[m.end():]
             return
 
-        # 3) 行内代码 `...`
+        # 2) 标题 #{1,6} 标题文本\n（只在换行时闭合，避免跨 token 误判）
+        m = re.match(r"(#{1,6})\s+(.+?)(\n)", self._buffer)
+        if m:
+            _write(f"{ANSI_BOLD}{m[2]}{ANSI_BOLD_OFF}\n")
+            self._buffer = self._buffer[m.end():]
+            return
+
+        # 3) 粗体 **...**
+        m = re.match(r"\*\*(.+?)\*\*", self._buffer)
+        if m:
+            _write(f"{ANSI_BOLD}{m[1]}{ANSI_BOLD_OFF}")
+            self._buffer = self._buffer[m.end():]
+            return
+
+        # 4) 行内代码 `...`
         m = re.match(r"`([^`\n]+)`", self._buffer)
         if m:
             _write(f"{ANSI_REVERSE}{m[1]}{ANSI_REVERSE_OFF}")
             self._buffer = self._buffer[m.end():]
             return
 
-        # 4) 安全纯文本：直到下一个 * 或 ` 之前的所有字符
-        m = re.match(r"[^*`]+", self._buffer)
+        # 5) 安全纯文本：直到下一个 * ` # 之前的所有字符
+        #    # 也被排除，防止标题标记符被过早输出
+        m = re.match(r"[^*`#]+", self._buffer)
         if m:
             _write(m[0])
             self._buffer = self._buffer[m.end():]
             return
 
-        # 缓冲区以 * 或 ` 开头，但不是完整格式 → 保留等待更多 token
+        # 缓冲区以 * ` # 开头，但不是完整格式 → 保留等待更多 token
 
 
 def _write(text: str) -> None:
