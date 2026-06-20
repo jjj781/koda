@@ -23,9 +23,13 @@ def create_provider(config: dict):
             model=config["model"] or "gpt-4o",
         )
     elif provider_name == "local":
+        base_url = config["openai_base_url"]
+        if base_url == "https://api.openai.com/v1" or not base_url:
+            print("错误：使用 local provider 时必须设置 OPENAI_BASE_URL 指向本地服务地址。")
+            return None
         inner = OpenAIProvider(
             api_key=config["openai_api_key"] or "not-needed",
-            base_url=config["openai_base_url"],
+            base_url=base_url,
             model=config["model"] or "llama-3",
         )
         return ReActProvider(inner)
@@ -64,6 +68,9 @@ def main() -> None:
     tools.register(SearchTool())
 
     provider = create_provider(config)
+    if provider is None:
+        return
+
     renderer = RichRenderer()
     loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
 

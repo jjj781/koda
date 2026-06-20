@@ -27,6 +27,32 @@ def test_create_provider_openai_返回_openai():
     assert isinstance(provider, OpenAIProvider)
 
 
+def test_create_provider_local_默认_base_url_返回_none_并提示错误(capsys):
+    config = {
+        "provider": "local",
+        "openai_api_key": "sk-local-test",
+        "openai_base_url": "https://api.openai.com/v1",
+        "model": "llama-3",
+    }
+    provider = create_provider(config)
+    assert provider is None
+    captured = capsys.readouterr()
+    assert "使用 local provider 时必须设置 OPENAI_BASE_URL" in captured.out
+
+
+def test_create_provider_local_空_base_url_返回_none_并提示错误(capsys):
+    config = {
+        "provider": "local",
+        "openai_api_key": "sk-local-test",
+        "openai_base_url": "",
+        "model": "llama-3",
+    }
+    provider = create_provider(config)
+    assert provider is None
+    captured = capsys.readouterr()
+    assert "使用 local provider 时必须设置 OPENAI_BASE_URL" in captured.out
+
+
 def test_create_provider_local_返回_react_包装_openai():
     config = {
         "provider": "local",
@@ -39,7 +65,17 @@ def test_create_provider_local_返回_react_包装_openai():
     assert isinstance(provider._inner, OpenAIProvider)
 
 
-def test_create_provider_claude_空模型使用默认值():
+def test_create_provider_local_自定义_base_url_返回_react():
+    config = {
+        "provider": "local",
+        "openai_api_key": "",
+        "openai_base_url": "http://127.0.0.1:8000/v1",
+        "model": "qwen2.5",
+    }
+    provider = create_provider(config)
+    assert isinstance(provider, ReActProvider)
+    assert isinstance(provider._inner, OpenAIProvider)
+    assert provider._inner.model == "qwen2.5"
     config = {
         "provider": "claude",
         "anthropic_api_key": "sk-ant-test",
