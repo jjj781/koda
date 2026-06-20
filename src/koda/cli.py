@@ -41,6 +41,16 @@ def create_provider(config: dict):
         )
 
 
+def _print_response(provider, response: str | None) -> None:
+    """流式 provider 已实时输出 token，这里只换行；非流式 provider 打印完整响应。"""
+    if hasattr(provider, "chat_stream"):
+        print()
+    elif response:
+        print(f"\n{response}")
+    else:
+        print()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
     parser.add_argument("--provider", choices=["claude", "openai", "local"], help="选择 LLM provider")
@@ -85,11 +95,7 @@ def main() -> None:
         if not user_input.strip():
             continue
         response = asyncio.run(loop.run(user_input))
-        # 流式输出已实时打印 token，非流式路径由下方输出
-        if response:
-            print(f"\n{response}")
-        else:
-            print()
+        _print_response(provider, response)
 
 
 if __name__ == "__main__":
