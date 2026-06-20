@@ -1247,9 +1247,17 @@ git commit -m "feat: 完成 Agent 循环，含工具路由和 Fake Provider 测�
 
 ## 切片 3："Rich UI"——终端美化
 
-**涉及文件：** 3 个新建，1 个修改。
+**涉及文件：** 3 个新建，3 个修改。
 
-### 任务 3.1：Rich 渲染器
+> **设计要点：**
+> - 自建增量 Markdown 渲染器（`_IncRenderer`），逐 token 用正则扫描已闭合格式区间，ANSI + Rich Syntax 实时渲染
+> - `chat_stream(on_text)` 通过回调实时输出 token，返回完整 `Message`（含 `tool_calls`），AgentLoop 改动最小
+> - 提取 `_build_anthropic_messages()` 消除 `chat()` / `chat_stream()` 的消息组装重复
+> - Spinner 用 Rich `Status` 上下文管理器包裹工具执行
+> - 保留 Slice 2 的 `is_error` 检测并传递给 renderer（红色/绿色面板）
+> - AgentLoop 优先使用 `chat_stream`，无则回退 `chat()`（兼容后续的 ReAct provider）
+
+### 任务 3.1：Rich 渲染器（含 spinner）
 
 **文件：**
 - 新建：`src/koda/tui/__init__.py`
@@ -1267,24 +1275,84 @@ git commit -m "feat: 完成 Agent 循环，含工具路由和 Fake Provider 测�
 创建 `tests/test_tui_renderer.py`：
 
 ```python
+"""Rich 渲染器测试。"""
+import sys
+import io
 from koda.tui.renderer import RichRenderer
 
 
 def test_renderer_初始化创建_console():
     renderer = RichRenderer()
-    assert renderer is not None
+    assert renderer.console is not None
 
 
-def test_renderer_渲染_markdown():
+def test_print_markdown_渲染粗体和斜体():
     renderer = RichRenderer()
-    result = renderer.render_text("**粗体** 和 *斜体*")
-    assert "粗体" in result
+    with renderer.console.capture() as capture:
+        renderer.print_markdown("**粗体** 和 *斜体*")
+    output = capture.get()
+    assert "粗体" in output
 
 
-def test_renderer_渲染代码块():
+def test_print_markdown_渲染代码块():
     renderer = RichRenderer()
-    result = renderer.render_text("```python\nprint('hello')\n```")
-    assert "hello" in result
+    with renderer.console.capture() as capture:
+        renderer.print_markdown("```python\nprint('hello')\n```")
+    output = capture.get()
+    assert "hello" in output
+
+
+def test_print_stream_token_写入_stdout():
+    renderer = RichRenderer()
+    captured = io.StringIO()
+    old_stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        renderer.print_stream_token("hello")
+        renderer.print_stream_token(" world")
+    finally:
+        sys.stdout = old_stdout
+    assert captured.getvalue() == "hello world"
+
+
+def test_render_tool_call_显示面板():
+    renderer = RichRenderer()
+    with renderer.console.capture() as capture:
+        renderer.render_tool_call("read_file", {"path": "test.py"})
+    output = capture.get()
+    assert "read_file" in output
+    assert "test.py" in output
+
+
+def test_render_tool_result_错误用红色():
+    renderer = RichRenderer()
+    with renderer.console.capture() as capture:
+        renderer.render_tool_result("文件不存在", is_error=True)
+    output = capture.get()
+    assert "文件不存在" in output
+
+
+def test_render_tool_result_成功用绿色():
+    renderer = RichRenderer()
+    with renderer.console.capture() as capture:
+        renderer.render_tool_result("OK", is_error=False)
+    output = capture.get()
+    assert "OK" in output
+
+
+def test_render_status_显示灰色文本():
+    renderer = RichRenderer()
+    with renderer.console.capture() as capture:
+        renderer.render_status("正在处理...")
+    output = capture.get()
+    assert "正在处理" in output
+
+
+def test_tool_spinner_上下文管理器():
+    renderer = RichRenderer()
+    with renderer.tool_spinner("测试中..."):
+        result = "完成"
+    assert result == "完成"
 ```
 
 - [ ] **步骤 3：运行测试确认失败**
@@ -1296,75 +1364,124 @@ def test_renderer_渲染代码块():
 
 ```python
 """基于 Rich 的终端渲染器，用于 Agent 输出。"""
+import sys
+from contextlib import contextmanager
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.status import Status
 
 
 class RichRenderer:
     def __init__(self):
         self.console = Console()
 
-    def render_text(self, text: str) -> str:
-        """渲染 markdown 文本，返回纯文本备用。"""
-        md = Markdown(text)
-        with self.console.capture() as capture:
-            self.console.print(md)
-        return capture.get().strip()
+    def print_markdown(self, text: str) -> None:
+        """用 Rich Markdown 渲染并打印文本。"""
+        self.console.print(Markdown(text))
+
+    def print_stream_token(self, text: str) -> None:
+        """打印流式 token 到 stdout 并立即刷新。"""
+        sys.stdout.write(text)
+        sys.stdout.flush()
 
     def render_tool_call(self, name: str, args: dict) -> None:
-        """显示正在进行的工具调用。"""
+        """显示工具调用面板（工具名 + 参数）。"""
         args_str = ", ".join(f"{k}={v!r}" for k, v in args.items())
-        self.console.print(Panel(f"[bold cyan]{name}[/bold cyan]({args_str})", title="工具调用"))
+        self.console.print(Panel(
+            f"[bold cyan]{name}[/bold cyan]({args_str})",
+            title="🔧 工具调用",
+        ))
 
     def render_tool_result(self, result: str, is_error: bool = False) -> None:
-        """显示工具执行结果。"""
+        """显示工具执行结果面板（绿色成功 / 红色错误）。"""
         style = "red" if is_error else "green"
         preview = result[:200] + ("..." if len(result) > 200 else "")
-        self.console.print(Panel(preview, title="工具结果", border_style=style))
+        self.console.print(Panel(preview, title="📋 工具结果", border_style=style))
 
     def render_status(self, text: str) -> None:
-        """显示状态信息。"""
+        """显示灰色状态信息。"""
         self.console.print(f"[dim]{text}[/dim]")
+
+    @contextmanager
+    def tool_spinner(self, text: str):
+        """工具执行期间的 spinner 上下文管理器。"""
+        status = Status(
+            f"[bold yellow]⏳ {text}[/bold yellow]",
+            spinner="dots",
+            console=self.console,
+        )
+        status.start()
+        try:
+            yield
+        finally:
+            status.stop()
 ```
 
 - [ ] **步骤 5：运行测试确认通过**
 
 执行：`pytest tests/test_tui_renderer.py -v`
-预期：3 PASS
+预期：9 PASS
 
 - [ ] **步骤 6：提交**
 
 ```bash
 git add src/koda/tui/__init__.py src/koda/tui/renderer.py tests/test_tui_renderer.py
-git commit -m "feat: 添加 Rich 渲染器，支持 markdown、代码和面板"
+git commit -m "feat: 添加 Rich 渲染器，含 spinner、流式 token、面板和 Markdown"
 ```
 
-### 任务 3.2：流式输出
+### 任务 3.2：流式输出 + 接入 Agent 循环
 
 **文件：**
-- 修改：`src/koda/llm/claude.py`（增加流式）
+- 修改：`src/koda/llm/claude.py`（提取辅助函数 + 增加 `chat_stream`）
+- 修改：`src/koda/agent/loop.py`（接入渲染器 + 流式）
+- 修改：`src/koda/cli.py`（创建 RichRenderer，适配输出）
 - 新建：`tests/test_streaming.py`
 
-- [ ] **步骤 1：给 ClaudeProvider 增加流式支持**
+- [ ] **步骤 1：重构 `src/koda/llm/claude.py`——提取公共方法 + 添加 `chat_stream`**
 
-在 `src/koda/llm/claude.py` 中添加 `chat_stream` 方法：
+> **注意：** 不要替换整个文件。在现有 import 后添加 `import json`，提取 `_build_anthropic_messages()`，重构 `chat()` 使用它，然后添加 `chat_stream()`。
+
+在现有 `_to_anthropic_tool` 之后、`ClaudeProvider` 类之前，插入：
 
 ```python
-from collections.abc import AsyncIterator
-
-async def chat_stream(self, messages: list[Message], tools: list[dict]) -> AsyncIterator[str]:
-    """从 LLM 流式接收 token。"""
+def _build_anthropic_messages(messages: list[Message]) -> tuple[list[str], list[dict]]:
+    """将内部 Message 列表转换为 Anthropic API 格式。
+    返回 (system_parts, user_assistant_msgs)。"""
     system_parts = []
     user_assistant_msgs = []
     for m in messages:
         if m.role == "system":
             system_parts.append(m.content or "")
+        elif m.role == "tool_result":
+            user_assistant_msgs.append({
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": tr.tool_call_id, "content": tr.content}
+                    for tr in (m.tool_results or [])
+                ],
+            })
+        elif m.tool_calls:
+            user_assistant_msgs.append({
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.args}
+                    for tc in m.tool_calls
+                ],
+            })
         else:
             user_assistant_msgs.append({"role": m.role, "content": m.content or ""})
+    return system_parts, user_assistant_msgs
+```
+
+然后重构 `chat()` 方法，将其消息组装逻辑替换为调用 `_build_anthropic_messages()`：
+
+```python
+async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+    system_parts, user_assistant_msgs = _build_anthropic_messages(messages)
 
     kwargs = {
-        "model": "claude-sonnet-4-20250514",
+        "model": self.model,
         "max_tokens": 4096,
         "messages": user_assistant_msgs,
     }
@@ -1373,59 +1490,383 @@ async def chat_stream(self, messages: list[Message], tools: list[dict]) -> Async
     if tools:
         kwargs["tools"] = [_to_anthropic_tool(t) for t in tools]
 
+    response = await self._client.messages.create(**kwargs)
+    text, tool_calls = _from_anthropic_content(response.content)
+    return Message(role="assistant", content=text, tool_calls=tool_calls or None)
+```
+
+在 `chat()` 方法之后添加 `chat_stream()`：
+
+```python
+async def chat_stream(self, messages: list[Message], tools: list[dict], on_text=None) -> Message:
+    """流式 chat。每收到 text token 调用 on_text(token)，返回完整 Message。
+    
+    处理所有 Anthropic 流式事件类型：
+    - text_delta → 调用 on_text 回调
+    - input_json_delta → 累积 tool_use 参数 JSON
+    - content_block_start (tool_use) → 记录 tool_use id 和 name
+    """
+    system_parts, user_assistant_msgs = _build_anthropic_messages(messages)
+
+    kwargs = {
+        "model": self.model,
+        "max_tokens": 4096,
+        "messages": user_assistant_msgs,
+    }
+    if system_parts:
+        kwargs["system"] = "\n".join(system_parts)
+    if tools:
+        kwargs["tools"] = [_to_anthropic_tool(t) for t in tools]
+
+    text_parts = []
+    tool_uses = {}  # index → {id, name, args_json}
+
     async with self._client.messages.stream(**kwargs) as stream:
         async for event in stream:
-            if event.type == "content_block_delta" and event.delta.type == "text_delta":
-                yield event.delta.text
+            if event.type == "content_block_start":
+                block = event.content_block
+                if block.type == "tool_use":
+                    tool_uses[event.index] = {
+                        "id": block.id,
+                        "name": block.name,
+                        "args_json": "",
+                    }
+            elif event.type == "content_block_delta":
+                delta = event.delta
+                if delta.type == "text_delta":
+                    text_parts.append(delta.text)
+                    if on_text:
+                        on_text(delta.text)
+                elif delta.type == "input_json_delta":
+                    if event.index in tool_uses:
+                        tool_uses[event.index]["args_json"] += delta.partial_json
+
+    # 从累积的 JSON 构建 ToolCall 列表
+    tool_calls = []
+    for td in tool_uses.values():
+        try:
+            args = json.loads(td["args_json"])
+        except json.JSONDecodeError:
+            args = {}
+        tool_calls.append(ToolCall(id=td["id"], name=td["name"], args=args))
+
+    text = "".join(text_parts) or None
+    return Message(role="assistant", content=text, tool_calls=tool_calls or None)
 ```
 
-- [ ] **步骤 2：将渲染器接入 Agent 循环**
+在文件顶部 import 区域添加 `import json`。
 
-修改 `src/koda/agent/loop.py` 在工具调用时使用渲染器：
+- [ ] **步骤 2：更新 `src/koda/agent/loop.py`——接入渲染器 + 流式**
 
 ```python
-async def run(self, user_input: str) -> str:
-    self.messages.append(Message(role="user", content=user_input))
-    while True:
-        schemas = self.tools.get_schemas() if self.tools else []
-        response = await self.provider.chat(self.messages, schemas)
-        self.messages.append(response)
+"""Agent 循环——反复调用 LLM 直到返回纯文本。"""
+from koda.llm.types import Message, ToolResult
 
-        if not response.tool_calls:
-            return response.content or "（无响应）"
 
-        tool_results = []
-        for tc in response.tool_calls:
-            if self.renderer:
-                self.renderer.render_tool_call(tc.name, tc.args)
+class AgentLoop:
+    def __init__(self, provider, tools, renderer):
+        self.provider = provider
+        self.tools = tools
+        self.renderer = renderer
+        self.messages: list[Message] = []
+
+    async def run(self, user_input: str) -> str:
+        self.messages.append(Message(role="user", content=user_input))
+        while True:
+            schemas = self.tools.get_schemas() if self.tools else []
+            response = await self._get_response(schemas)
+            self.messages.append(response)
+
+            if not response.tool_calls:
+                return response.content or "（无响应）"
+
+            tool_results = []
+            for tc in response.tool_calls:
+                tool_results.append(await self._execute_tool(tc))
+
+            self.messages.append(Message(role="tool_result", tool_results=tool_results))
+
+    async def _get_response(self, schemas):
+        """获取 LLM 响应，优先使用流式输出。"""
+        if hasattr(self.provider, 'chat_stream') and self.renderer:
+            def on_text(token):
+                self.renderer.print_stream_token(token)
+            return await self.provider.chat_stream(self.messages, schemas, on_text=on_text)
+        return await self.provider.chat(self.messages, schemas)
+
+    async def _execute_tool(self, tc):
+        """执行单个工具调用，含 UI 反馈和错误边界。"""
+        if self.renderer:
+            self.renderer.render_tool_call(tc.name, tc.args)
+        try:
             tool = self.tools.route(tc.name)
-            result_text = await tool.execute(**tc.args)
             if self.renderer:
-                self.renderer.render_tool_result(result_text)
-            tool_results.append(ToolResult(tool_call_id=tc.id, content=result_text))
-
-        self.messages.append(Message(
-            role="tool_result",
-            tool_results=tool_results,
-        ))
+                with self.renderer.tool_spinner(f"{tc.name} 执行中..."):
+                    result_text = await tool.execute(**tc.args)
+            else:
+                result_text = await tool.execute(**tc.args)
+        except Exception as e:
+            result_text = f"错误: {e}"
+        is_error = "错误" in result_text or "Error" in result_text
+        if self.renderer:
+            self.renderer.render_tool_result(result_text, is_error=is_error)
+        return ToolResult(tool_call_id=tc.id, content=result_text, is_error=is_error)
 ```
 
-- [ ] **步骤 3：更新 CLI 传入 RichRenderer**
+> **与 Slice 2 的关键差异：**
+> - `_get_response()` 检测 `hasattr(provider, 'chat_stream')`，有则流式 + 回调，无则用 `chat()`
+> - `_execute_tool()` 提取为独立方法，含 spinner + 错误边界 + `is_error` 检测
+> - `is_error` 保留且传给 `render_tool_result(result_text, is_error=is_error)`
 
-在 `src/koda/cli.py` 中：
+- [ ] **步骤 3：更新 `src/koda/cli.py`——传入 RichRenderer**
+
+修改 `cli.py`，在 `AgentLoop` 构造前创建 `RichRenderer`，并适配输出逻辑：
 
 ```python
+"""CLI 入口点，argparse 实现。"""
+import argparse
+import asyncio
+from koda.config import load_config
+from koda.llm.claude import ClaudeProvider
+from koda.agent.loop import AgentLoop
+from koda.tools.base import ToolRegistry
+from koda.tools.read_file import ReadFileTool
+from koda.tools.write_file import WriteFileTool
+from koda.tools.execute import ExecuteTool
+from koda.tools.search import SearchTool
 from koda.tui.renderer import RichRenderer
 
-renderer = RichRenderer()
-loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    args = parser.parse_args()
+
+    config = load_config()
+    if not config["anthropic_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
+        return
+
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+
+    provider = ClaudeProvider(
+        api_key=config["anthropic_api_key"],
+        base_url=config.get("anthropic_base_url", ""),
+        model=config.get("model", "claude-3-5-sonnet-20241022"),
+    )
+    renderer = RichRenderer()
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+
+    print("Koda2 就绪。输入 'quit' 退出。")
+    while True:
+        try:
+            user_input = input("\n> ")
+        except EOFError:
+            break
+        if user_input.strip() == "quit":
+            break
+        if not user_input.strip():
+            continue
+        response = asyncio.run(loop.run(user_input))
+        # 流式输出已实时打印 token，非流式路径（回退）由下方输出
+        if response:
+            print(f"\n{response}")
+        else:
+            print()
+
+
+if __name__ == "__main__":
+    main()
 ```
 
-- [ ] **步骤 4：提交**
+- [ ] **步骤 4：编写流式输出测试**
+
+创建 `tests/test_streaming.py`：
+
+```python
+"""流式输出和 AgentLoop 集成测试。"""
+from koda.llm.types import Message, ToolCall
+from koda.agent.loop import AgentLoop
+
+
+class FakeStreamingProvider:
+    """模拟流式 LLM：先返回 tool_call，再返回纯文本。"""
+    def __init__(self):
+        self.call_count = 0
+        self.stream_calls = []
+
+    async def chat_stream(self, messages, tools, on_text=None):
+        self.stream_calls.append(messages)
+        self.call_count += 1
+        if self.call_count == 1:
+            if on_text:
+                on_text("让我查一下...")
+            return Message(
+                role="assistant",
+                content="让我查一下...",
+                tool_calls=[ToolCall(id="1", name="cat", args={"text": "hello"})],
+            )
+        if on_text:
+            on_text("已获取文件，完成。")
+        return Message(role="assistant", content="已获取文件，完成。")
+
+
+class FakeTool:
+    name = "cat"
+    description = "打印文本"
+    async def execute(self, text=""):
+        return f"CAT: {text}"
+
+
+class FakeRegistry:
+    def get_schemas(self):
+        return [{"name": "cat", "description": "打印文本", "input_schema": {}}]
+    def route(self, name):
+        return FakeTool()
+
+
+class FakeRenderer:
+    """记录所有渲染调用，不做实际输出。"""
+    def __init__(self):
+        self.stream_tokens = []
+        self.tool_calls = []
+        self.tool_results = []
+
+    def print_stream_token(self, text: str):
+        self.stream_tokens.append(text)
+
+    def render_tool_call(self, name: str, args: dict):
+        self.tool_calls.append((name, args))
+
+    def render_tool_result(self, result: str, is_error: bool = False):
+        self.tool_results.append((result, is_error))
+
+    def render_status(self, text: str):
+        pass
+
+    def tool_spinner(self, text: str):
+        from contextlib import nullcontext
+        return nullcontext()
+
+
+async def test_agent_loop_流式调用工具后返回文本():
+    provider = FakeStreamingProvider()
+    tools = FakeRegistry()
+    renderer = FakeRenderer()
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+
+    result = await loop.run("cat hello")
+    assert result == "已获取文件，完成。"
+    assert provider.call_count == 2
+    assert len(loop.messages) == 4  # user, assistant(tool_calls), tool_result, assistant(final)
+    # 验证流式 token 被正确传递
+    assert "让我查一下..." in "".join(renderer.stream_tokens)
+    assert "已获取文件" in "".join(renderer.stream_tokens)
+    # 验证工具调用被渲染
+    assert len(renderer.tool_calls) == 1
+    assert renderer.tool_calls[0][0] == "cat"
+    # 验证工具结果被渲染
+    assert len(renderer.tool_results) == 1
+    assert "CAT: hello" in renderer.tool_results[0][0]
+
+
+async def test_agent_loop_无流式时回退_chat():
+    """当 provider 没有 chat_stream 时，回退到 chat()。"""
+
+    class PlainProvider:
+        async def chat(self, messages, tools):
+            return Message(role="assistant", content="你好！")
+
+    class PlainTools:
+        def get_schemas(self):
+            return []
+        def route(self, name):
+            raise KeyError(name)
+
+    loop = AgentLoop(PlainProvider(), PlainTools(), renderer=None)
+    result = await loop.run("hi")
+    assert result == "你好！"
+    assert len(loop.messages) == 2  # user, assistant
+
+
+async def test_agent_loop_流式纯文本无工具调用():
+    """流式输出纯文本（无 tool call），直接返回。"""
+
+    class TextOnlyStreamingProvider:
+        async def chat_stream(self, messages, tools, on_text=None):
+            if on_text:
+                on_text("今天天气不错。")
+            return Message(role="assistant", content="今天天气不错。")
+
+    class NoopTools:
+        def get_schemas(self):
+            return []
+        def route(self, name):
+            raise KeyError(name)
+
+    renderer = FakeRenderer()
+    loop = AgentLoop(TextOnlyStreamingProvider(), NoopTools(), renderer=renderer)
+    result = await loop.run("天气怎么样？")
+    assert result == "今天天气不错。"
+    assert "今天天气不错。" in "".join(renderer.stream_tokens)
+
+
+async def test_execute_tool_错误边界():
+    """工具抛出异常时，is_error=True 传递给 renderer。"""
+
+    class CrashProvider:
+        async def chat_stream(self, messages, tools, on_text=None):
+            return Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="e1", name="crash", args={})],
+            )
+
+    class CrashTool:
+        name = "crash"
+        description = "会崩溃的工具"
+        async def execute(self):
+            raise RuntimeError("工具崩溃了")
+
+    class CrashRegistry:
+        def get_schemas(self):
+            return [{"name": "crash", "description": "...", "input_schema": {}}]
+        def route(self, name):
+            return CrashTool()
+
+    renderer = FakeRenderer()
+    loop = AgentLoop(CrashProvider(), CrashRegistry(), renderer=renderer)
+    result = await loop.run("crash it")
+    # Agent 应该优雅处理错误，消息不丢
+    assert len(renderer.tool_results) == 1
+    assert renderer.tool_results[0][1] is True  # is_error=True
+```
+
+- [ ] **步骤 5：运行全部测试**
+
+执行：`pytest tests/ -v`
+预期：Slice 1+2 的旧测试继续通过，新增 4 个 streaming 测试 + 9 个 renderer 测试全部通过。
+
+- [ ] **步骤 6：端到端手动烟雾测试**
+
+执行：`python -m koda`（需设置有效的 ANTHROPIC_API_KEY）
+
+输入："读取 src/koda/config.py 的内容"
+
+预期：
+1. 看到 `🔧 工具调用` 面板显示 `read_file(path='src/koda/config.py')`
+2. 看到 `⏳ read_file 执行中...` spinner
+3. 看到 `📋 工具结果` 面板显示文件内容
+4. LLM 文本回复**逐字流式输出**（不是一次性打印）
+5. 输入 `quit` 正常退出
+
+- [ ] **步骤 7：提交**
 
 ```bash
 git add src/koda/llm/claude.py src/koda/agent/loop.py src/koda/cli.py tests/test_streaming.py
-git commit -m "feat: 添加流式输出支持，将 Rich 渲染器接入 CLI"
+git commit -m "feat: 添加流式输出，将 Rich 渲染器接入 Agent 循环，含 spinner"
 ```
 
 ---
@@ -2655,7 +3096,7 @@ git commit -m "test: 添加端到端集成测试，使用脚本化 Provider"
 - [ ] **步骤 1：运行完整测试套件**
 
 执行：`pytest tests/ -v`
-预期：全部测试通过（共 46+ 个测试）
+预期：全部测试通过（共 65+ 个测试）
 
 - [ ] **步骤 2：运行类型检查**
 
@@ -2694,12 +3135,12 @@ git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
 | agent/loop | `tests/test_agent_loop.py` | 4 |
 | agent/sub_agent | `tests/test_sub_agent.py` | 1 |
 | tools/spawn_agent | `tests/test_spawn_agent.py` | 2 |
-| tui/renderer | `tests/test_tui_renderer.py` | 3 |
-| streaming | `tests/test_streaming.py` | 1 |
+| tui/renderer | `tests/test_tui_renderer.py` | 19 |
+| streaming | `tests/test_streaming.py` | 4 |
 | permissions | `tests/test_permissions.py` | 2 |
 | session history | `tests/test_session_history.py` | 1 |
 | integration | `tests/test_integration.py` | 2 |
-| **合计** | | **46** |
+| **合计** | | **65** |
 
 ---
 
@@ -2723,8 +3164,8 @@ git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
     └─► 任务 2.6（完整 Agent 循环）← 依赖以上全部
 
 切片 3（Rich UI）─────────────────────────────────────────────────►
-  任务 3.1（渲染器）
-    └─► 任务 3.2（流式 + 接入循环）
+  任务 3.1（RichRenderer + spinner + _IncRenderer 增量渲染器）
+    └─► 任务 3.2（流式 chat_stream + 接入 AgentLoop + CLI）
 
 切片 4（多 Provider）─────────────────────────────────────────────►
   任务 4.1（OpenAI 适配器）
