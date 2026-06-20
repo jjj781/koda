@@ -54,22 +54,25 @@ def _from_openai_response(response) -> Message:
     msg = choice.message
     tool_calls = None
     if msg.tool_calls:
-        tool_calls = [
-            ToolCall(
-                id=tc.id,
-                name=tc.function.name,
-                args=json.loads(tc.function.arguments),
-            )
-            for tc in msg.tool_calls
-        ]
-    return Message(role="assistant", content=msg.content, tool_calls=tool_calls)
+        parsed = []
+        for tc in msg.tool_calls:
+            try:
+                args = json.loads(tc.function.arguments)
+            except json.JSONDecodeError:
+                args = {}
+            parsed.append(ToolCall(id=tc.id, name=tc.function.name, args=args))
+        tool_calls = parsed
+    return Message(role="assistant", content=msg.content if msg.content else None, tool_calls=tool_calls)
 
 
 class OpenAIProvider(AbstractProvider):
-    def __init__(self, api_key: str, base_url: str = "https://api.openai.com/v1", model: str = "gpt-4o"):
+    def __init__(self, api_key: str, base_url: str = "", model: str = "gpt-4o"):
         self.api_key = api_key
         self.model = model
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        kwargs = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        self._client = AsyncOpenAI(**kwargs)
 
     async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
         kwargs = {
@@ -81,3 +84,52 @@ class OpenAIProvider(AbstractProvider):
 
         response = await self._client.chat.completions.create(**kwargs)
         return _from_openai_response(response)
+
+    async def chat_stream(self, messages: list[Message], tools: list[dict], on_text=None) -> Message:
+        """流式 chat。每收到 text token 调用 on_text(token)，返回完整 Message。
+
+        处理 OpenAI 流式 delta：
+        - delta.content → 调用 on_text 回调
+        - delta.tool_calls → 按 index 累积 id、function.name、function.arguments
+        """
+        kwargs = {
+            "model": self.model,
+            "messages": _to_openai_messages(messages),
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = _to_openai_tools(tools)
+
+        text_parts = []
+        tool_calls_by_index = {}  # index → {id, name, arguments}
+
+        response = await self._client.chat.completions.create(**kwargs)
+        async for chunk in response:
+            delta = chunk.choices[0].delta
+            if delta.content:
+                text_parts.append(delta.content)
+                if on_text:
+                    on_text(delta.content)
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    idx = tc.index
+                    if idx not in tool_calls_by_index:
+                        tool_calls_by_index[idx] = {"id": "", "name": "", "arguments": ""}
+                    entry = tool_calls_by_index[idx]
+                    if tc.id:
+                        entry["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        entry["name"] = tc.function.name
+                    if tc.function and tc.function.arguments:
+                        entry["arguments"] += tc.function.arguments
+
+        tool_calls = []
+        for entry in tool_calls_by_index.values():
+            try:
+                args = json.loads(entry["arguments"])
+            except json.JSONDecodeError:
+                args = {}
+            tool_calls.append(ToolCall(id=entry["id"], name=entry["name"], args=args))
+
+        text = "".join(text_parts) or None
+        return Message(role="assistant", content=text, tool_calls=tool_calls or None)
