@@ -1873,7 +1873,7 @@ git commit -m "feat: 添加流式输出，将 Rich 渲染器接入 Agent 循环�
 
 ## 切片 4："Multi-Provider"——多 LLM 支持
 
-**涉及文件：** 2 个新建，1 个修改。
+**涉及文件：** 4 个新建，2 个修改。
 
 ### 任务 4.1：OpenAI 适配器
 
@@ -1887,7 +1887,7 @@ git commit -m "feat: 添加流式输出，将 Rich 渲染器接入 Agent 循环�
 
 ```python
 from koda.llm.openai import OpenAIProvider
-from koda.llm.types import Message, ToolCall
+from koda.llm.types import Message, ToolCall, ToolResult
 
 
 def test_openai_provider_初始化():
@@ -1903,7 +1903,7 @@ def test_to_openai_messages_转换_tool_calls():
             ToolCall(id="abc", name="read_file", args={"path": "test.py"})
         ]),
         Message(role="tool_result", tool_results=[
-            {"tool_call_id": "abc", "content": "文件内容"}
+            ToolResult(tool_call_id="abc", content="文件内容")
         ]),
     ]
     result = _to_openai_messages(msgs)
@@ -2033,6 +2033,8 @@ git add src/koda/llm/openai.py tests/test_llm_openai.py
 git commit -m "feat: 添加 OpenAI provider 适配器"
 ```
 
+> **注：** 本任务只实现非流式 `chat()`。Slice 3 的 AgentLoop 会检测到 OpenAI provider 没有 `chat_stream` 方法并自动回退到 `chat()`，功能完整但切到 OpenAI/local 时不会逐 token 显示。如需体验一致，可在本切片完成后追加 `OpenAIProvider.chat_stream()`。
+
 ### 任务 4.2：ReAct 回退适配器
 
 **文件：**
@@ -2059,7 +2061,9 @@ REACT_SYSTEM_PROMPT = """\
 {"name": "工具名", "args": {"参数1": "值1"}}
 </tool_call>
 
-工具执行结果会返回给你。继续直到任务完成。"""
+工具执行结果会返回给你。继续直到任务完成。
+
+可用工具及其参数 schema："""
 
 
 class ReActProvider(AbstractProvider):
@@ -2071,10 +2075,11 @@ class ReActProvider(AbstractProvider):
     async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
         system_msg = REACT_SYSTEM_PROMPT
         if tools:
-            tool_descs = "\n".join(
-                f"- {t['name']}: {t['description']}" for t in tools
+            tool_descs = "\n\n".join(
+                f"- {t['name']}: {t['description']}\n  参数 schema: {json.dumps(t['input_schema'], ensure_ascii=False)}"
+                for t in tools
             )
-            system_msg += f"\n\n可用工具：\n{tool_descs}"
+            system_msg += f"\n\n{tool_descs}"
 
         augmented = [Message(role="system", content=system_msg)] + messages
         response = await self._inner.chat(augmented, tools=[])
@@ -2175,6 +2180,7 @@ def load_config() -> dict:
     load_dotenv()
     return {
         "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
+        "anthropic_base_url": os.getenv("ANTHROPIC_BASE_URL", ""),
         "openai_api_key": os.getenv("OPENAI_API_KEY", ""),
         "openai_base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         "provider": os.getenv("KODA_PROVIDER", "claude"),
@@ -2218,7 +2224,11 @@ def create_provider(config: dict):
         )
         return ReActProvider(inner)
     else:
-        return ClaudeProvider(api_key=config["anthropic_api_key"])
+        return ClaudeProvider(
+            api_key=config["anthropic_api_key"],
+            base_url=config.get("anthropic_base_url", ""),
+            model=config.get("model", "claude-3-5-sonnet-20241022"),
+        )
 
 
 def main() -> None:
@@ -2237,7 +2247,7 @@ def main() -> None:
     if provider_name == "claude" and not config["anthropic_api_key"]:
         print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
         return
-    if provider_name in ("openai", "local") and not config["openai_api_key"]:
+    if provider_name == "openai" and not config["openai_api_key"]:
         print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。")
         return
 
@@ -2262,8 +2272,11 @@ def main() -> None:
         if not user_input.strip():
             continue
         response = asyncio.run(loop.run(user_input))
-        rendered = renderer.render_text(response)
-        print(f"\n{rendered}")
+        # 流式输出已实时打印 token，非流式路径由下方输出
+        if response:
+            print(f"\n{response}")
+        else:
+            print()
 
 
 if __name__ == "__main__":
@@ -2897,7 +2910,11 @@ def create_provider(config: dict):
         )
         return ReActProvider(inner)
     else:
-        return ClaudeProvider(api_key=config["anthropic_api_key"])
+        return ClaudeProvider(
+            api_key=config["anthropic_api_key"],
+            base_url=config.get("anthropic_base_url", ""),
+            model=config.get("model", "claude-3-5-sonnet-20241022"),
+        )
 
 
 def create_tools(provider, renderer) -> ToolRegistry:
@@ -2939,7 +2956,7 @@ def main() -> None:
     if provider_name == "claude" and not config["anthropic_api_key"]:
         print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。", file=sys.stderr)
         sys.exit(1)
-    if provider_name in ("openai", "local") and not config["openai_api_key"]:
+    if provider_name == "openai" and not config["openai_api_key"]:
         print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。", file=sys.stderr)
         sys.exit(1)
 
@@ -2950,8 +2967,7 @@ def main() -> None:
 
     if args.prompt:
         response = asyncio.run(loop.run(args.prompt))
-        rendered = renderer.render_text(response)
-        print(rendered)
+        renderer.print_markdown(response)
         return
 
     print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
@@ -2967,8 +2983,11 @@ def main() -> None:
             continue
         try:
             response = asyncio.run(loop.run(user_input))
-            rendered = renderer.render_text(response)
-            print(f"\n{rendered}")
+            # 流式输出已实时打印 token，非流式路径由下方输出
+            if response:
+                print(f"\n{response}")
+            else:
+                print()
         except Exception as e:
             print(f"\n[错误] {e}", file=sys.stderr)
 
