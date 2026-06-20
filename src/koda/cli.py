@@ -23,7 +23,6 @@ def create_provider(config: dict):
             model=config["model"] or "gpt-4o",
         )
     elif provider_name == "local":
-        from koda.llm.openai import OpenAIProvider
         inner = OpenAIProvider(
             api_key=config["openai_api_key"] or "not-needed",
             base_url=config["openai_base_url"],
@@ -34,7 +33,7 @@ def create_provider(config: dict):
         return ClaudeProvider(
             api_key=config["anthropic_api_key"],
             base_url=config.get("anthropic_base_url", ""),
-            model=config.get("model", "claude-3-5-sonnet-20241022"),
+            model=config["model"] or "claude-3-5-sonnet-20241022",
         )
 
 
