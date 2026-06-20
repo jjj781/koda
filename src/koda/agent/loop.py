@@ -26,11 +26,10 @@ class AgentLoop:
             self.messages.append(Message(role="tool_result", tool_results=tool_results))
 
     async def _get_response(self, schemas):
-        """获取 LLM 响应，优先使用流式输出。"""
+        """获取 LLM 响应，优先使用流式输出（Rich Live Markdown 实时渲染）。"""
         if hasattr(self.provider, 'chat_stream') and self.renderer:
-            def on_text(token):
-                self.renderer.print_stream_token(token)
-            return await self.provider.chat_stream(self.messages, schemas, on_text=on_text)
+            with self.renderer.stream_live() as add_token:
+                return await self.provider.chat_stream(self.messages, schemas, on_text=add_token)
         return await self.provider.chat(self.messages, schemas)
 
     async def _execute_tool(self, tc):

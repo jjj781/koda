@@ -2,6 +2,7 @@
 import sys
 from contextlib import contextmanager
 from rich.console import Console
+from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.status import Status
@@ -15,8 +16,25 @@ class RichRenderer:
         """用 Rich Markdown 渲染并打印文本。"""
         self.console.print(Markdown(text))
 
+    @contextmanager
+    def stream_live(self):
+        """上下文管理器：提供 Live Markdown 实时渲染。
+
+        用法：
+            with renderer.stream_live() as add_token:
+                add_token("**粗体**")
+                add_token(" 后续文本")
+        每调用 add_token 时，Live 面板立即更新渲染后的 Markdown。
+        """
+        buffer = [""]
+        with Live(Markdown(""), console=self.console, refresh_per_second=8) as live:
+            def add_token(text: str) -> None:
+                buffer[0] += text
+                live.update(Markdown(buffer[0]))
+            yield add_token
+
     def print_stream_token(self, text: str) -> None:
-        """打印流式 token 到 stdout 并立即刷新。"""
+        """打印流式 token 到 stdout 并立即刷新（无格式，用于回退路径）。"""
         sys.stdout.write(text)
         sys.stdout.flush()
 

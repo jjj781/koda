@@ -46,9 +46,9 @@ def main() -> None:
         if not user_input.strip():
             continue
         response = asyncio.run(loop.run(user_input))
-        # 流式输出已实时打印 token，非流式路径（回退）由下方输出
+        # 流式输出已通过 Live 实时渲染，仅添加换行
         if response:
-            print(f"\n{response}")
+            print()
         else:
             print()
 

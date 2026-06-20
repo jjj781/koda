@@ -46,8 +46,12 @@ class FakeRenderer:
         self.tool_calls = []
         self.tool_results = []
 
-    def print_stream_token(self, text: str):
-        self.stream_tokens.append(text)
+    def stream_live(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def _cm():
+            yield lambda text: self.stream_tokens.append(text)
+        return _cm()
 
     def render_tool_call(self, name: str, args: dict):
         self.tool_calls.append((name, args))
