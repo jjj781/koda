@@ -3,6 +3,8 @@ import argparse
 import asyncio
 from koda.config import load_config
 from koda.llm.claude import ClaudeProvider
+from koda.llm.openai import OpenAIProvider
+from koda.llm.react import ReActProvider
 from koda.agent.loop import AgentLoop
 from koda.tools.base import ToolRegistry
 from koda.tools.read_file import ReadFileTool
@@ -12,13 +14,48 @@ from koda.tools.search import SearchTool
 from koda.tui.renderer import RichRenderer
 
 
+def create_provider(config: dict):
+    provider_name = config["provider"]
+    if provider_name == "openai":
+        return OpenAIProvider(
+            api_key=config["openai_api_key"],
+            base_url=config["openai_base_url"],
+            model=config["model"] or "gpt-4o",
+        )
+    elif provider_name == "local":
+        from koda.llm.openai import OpenAIProvider
+        inner = OpenAIProvider(
+            api_key=config["openai_api_key"] or "not-needed",
+            base_url=config["openai_base_url"],
+            model=config["model"] or "llama-3",
+        )
+        return ReActProvider(inner)
+    else:
+        return ClaudeProvider(
+            api_key=config["anthropic_api_key"],
+            base_url=config.get("anthropic_base_url", ""),
+            model=config.get("model", "claude-3-5-sonnet-20241022"),
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    parser.add_argument("--provider", choices=["claude", "openai", "local"], help="选择 LLM provider")
+    parser.add_argument("--model", help="模型名称覆盖")
     args = parser.parse_args()
 
     config = load_config()
-    if not config["anthropic_api_key"]:
+    if args.provider:
+        config["provider"] = args.provider
+    if args.model:
+        config["model"] = args.model
+
+    provider_name = config["provider"]
+    if provider_name == "claude" and not config["anthropic_api_key"]:
         print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
+        return
+    if provider_name == "openai" and not config["openai_api_key"]:
+        print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。")
         return
 
     tools = ToolRegistry()
@@ -27,15 +64,11 @@ def main() -> None:
     tools.register(ExecuteTool())
     tools.register(SearchTool())
 
-    provider = ClaudeProvider(
-        api_key=config["anthropic_api_key"],
-        base_url=config.get("anthropic_base_url", ""),
-        model=config.get("model", "claude-3-5-sonnet-20241022"),
-    )
+    provider = create_provider(config)
     renderer = RichRenderer()
     loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
 
-    print("Koda2 就绪。输入 'quit' 退出。")
+    print(f"Koda2 ({provider_name}) 就绪。输入 'quit' 退出。")
     while True:
         try:
             user_input = input("\n> ")
@@ -46,9 +79,9 @@ def main() -> None:
         if not user_input.strip():
             continue
         response = asyncio.run(loop.run(user_input))
-        # 流式输出已通过 Live 实时渲染，仅添加换行
+        # 流式输出已实时打印 token，非流式路径由下方输出
         if response:
-            print()
+            print(f"\n{response}")
         else:
             print()
 

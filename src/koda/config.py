@@ -8,5 +8,8 @@ def load_config() -> dict:
     return {
         "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
         "anthropic_base_url": os.getenv("ANTHROPIC_BASE_URL", ""),
-        "model": os.getenv("KODA_MODEL", "claude-3-5-sonnet-20241022"),
+        "openai_api_key": os.getenv("OPENAI_API_KEY", ""),
+        "openai_base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        "provider": os.getenv("KODA_PROVIDER", "claude"),
+        "model": os.getenv("KODA_MODEL", ""),
     }
