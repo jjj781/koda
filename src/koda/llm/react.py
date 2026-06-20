@@ -27,13 +27,15 @@ class ReActProvider(AbstractProvider):
         self._inner = inner_provider
 
     async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
+        if not tools:
+            return await self._inner.chat(messages, tools=[])
+
         system_msg = REACT_SYSTEM_PROMPT
-        if tools:
-            tool_descs = "\n\n".join(
-                f"- {t['name']}: {t['description']}\n  参数 schema: {json.dumps(t['input_schema'], ensure_ascii=False)}"
-                for t in tools
-            )
-            system_msg += f"\n\n{tool_descs}"
+        tool_descs = "\n\n".join(
+            f"- {t['name']}: {t['description']}\n  参数 schema: {json.dumps(t['input_schema'], ensure_ascii=False)}"
+            for t in tools
+        )
+        system_msg += f"\n\n{tool_descs}"
 
         augmented = [Message(role="system", content=system_msg)] + messages
         response = await self._inner.chat(augmented, tools=[])
@@ -54,13 +56,21 @@ def _parse_tool_calls(text: str) -> list[ToolCall]:
     for i, m in enumerate(matches):
         try:
             data = json.loads(m)
-            result.append(ToolCall(
-                id=f"react_{i}",
-                name=data["name"],
-                args=data.get("args", {}),
-            ))
         except json.JSONDecodeError:
             continue
+        if not isinstance(data, dict):
+            continue
+        name = data.get("name")
+        if not isinstance(name, str):
+            continue
+        args = data.get("args", {})
+        if not isinstance(args, dict):
+            args = {}
+        result.append(ToolCall(
+            id=f"react_{i}",
+            name=name,
+            args=args,
+        ))
     return result
 
 
