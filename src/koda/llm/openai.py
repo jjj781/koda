@@ -20,7 +20,7 @@ def _to_openai_messages(messages: list[Message]) -> list[dict]:
         elif m.role == "assistant" and m.tool_calls:
             result.append({
                 "role": "assistant",
-                "content": m.content,
+                "content": m.content or "",
                 "tool_calls": [
                     {
                         "id": tc.id,
@@ -105,6 +105,8 @@ class OpenAIProvider(AbstractProvider):
 
         response = await self._client.chat.completions.create(**kwargs)
         async for chunk in response:
+            if not chunk.choices:
+                continue
             delta = chunk.choices[0].delta
             if delta.content:
                 text_parts.append(delta.content)
@@ -118,10 +120,11 @@ class OpenAIProvider(AbstractProvider):
                     entry = tool_calls_by_index[idx]
                     if tc.id:
                         entry["id"] = tc.id
-                    if tc.function and tc.function.name:
-                        entry["name"] = tc.function.name
-                    if tc.function and tc.function.arguments:
-                        entry["arguments"] += tc.function.arguments
+                    if tc.function:
+                        if tc.function.name:
+                            entry["name"] = tc.function.name
+                        if tc.function.arguments:
+                            entry["arguments"] += tc.function.arguments
 
         tool_calls = []
         for entry in tool_calls_by_index.values():

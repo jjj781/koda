@@ -39,7 +39,7 @@ def test_to_openai_messages_转换_tool_calls():
     assert len(result) == 3
     assert result[0] == {"role": "user", "content": "hi"}
     assert result[1]["role"] == "assistant"
-    assert result[1]["content"] is None
+    assert result[1]["content"] == ""
     assert len(result[1]["tool_calls"]) == 1
     assert result[1]["tool_calls"][0]["id"] == "abc"
     assert result[1]["tool_calls"][0]["type"] == "function"
@@ -122,3 +122,104 @@ async def test_openai_provider_发送消息并返回响应():
     assert response.role == "assistant"
     assert response.content is not None
     assert "hello" in response.content.lower()
+
+
+class _FakeStream:
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    def __aiter__(self):
+        return iter(self._chunks).__aiter__() if hasattr(iter(self._chunks), "__aiter__") else self._async_iter()
+
+    async def _async_iter(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeCompletions:
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    async def create(self, **kwargs):
+        return _FakeStream(self._chunks)
+
+
+class _FakeClient:
+    def __init__(self, chunks):
+        self.chat = type("FakeChat", (), {"completions": _FakeCompletions(chunks)})()
+
+
+def _make_chunk(content=None, tool_calls=None, empty_choices=False):
+    if empty_choices:
+        choices = []
+    else:
+        delta = type("FakeDelta", (), {"content": content, "tool_calls": tool_calls})()
+        choices = [type("FakeChoice", (), {"delta": delta})()]
+    return type("FakeChunk", (), {"choices": choices})()
+
+
+def _make_tool_call(index=0, id=None, name=None, arguments=None):
+    func = type("FakeFunction", (), {"name": name, "arguments": arguments})() if (name is not None or arguments is not None) else None
+    return type("FakeToolCall", (), {"index": index, "id": id, "function": func})()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_回调接收文本token():
+    provider = OpenAIProvider(api_key="sk-test")
+    chunks = [
+        _make_chunk(content="Hello"),
+        _make_chunk(content=" world"),
+        _make_chunk(content="!"),
+    ]
+    provider._client = _FakeClient(chunks)
+
+    tokens = []
+    result = await provider.chat_stream([Message(role="user", content="hi")], tools=[], on_text=tokens.append)
+
+    assert tokens == ["Hello", " world", "!"]
+    assert result.content == "Hello world!"
+    assert result.tool_calls is None
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_累积分片tool_calls():
+    provider = OpenAIProvider(api_key="sk-test")
+    chunks = [
+        _make_chunk(tool_calls=[_make_tool_call(index=0, id="t1", name="read_file", arguments='{"path"')]),
+        _make_chunk(tool_calls=[_make_tool_call(index=0, id=None, name=None, arguments=':"test.py"}')]),
+    ]
+    provider._client = _FakeClient(chunks)
+
+    result = await provider.chat_stream([Message(role="user", content="read")], tools=[], on_text=None)
+
+    assert result.content is None
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "t1"
+    assert result.tool_calls[0].name == "read_file"
+    assert result.tool_calls[0].args == {"path": "test.py"}
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_空流返回_none():
+    provider = OpenAIProvider(api_key="sk-test")
+    provider._client = _FakeClient([])
+
+    result = await provider.chat_stream([Message(role="user", content="hi")], tools=[], on_text=None)
+
+    assert result.role == "assistant"
+    assert result.content is None
+    assert result.tool_calls is None
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_跳过空choices():
+    provider = OpenAIProvider(api_key="sk-test")
+    chunks = [
+        _make_chunk(empty_choices=True),
+        _make_chunk(content="ok"),
+    ]
+    provider._client = _FakeClient(chunks)
+
+    result = await provider.chat_stream([Message(role="user", content="hi")], tools=[], on_text=None)
+
+    assert result.content == "ok"
