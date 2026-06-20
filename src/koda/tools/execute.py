@@ -1,8 +1,20 @@
 """Shell 命令执行工具。"""
 import asyncio
+import locale
 from koda.tools.base import Tool
 
 EXECUTE_TIMEOUT = 60  # 秒
+
+# 系统编码：Windows 中文环境返回 cp936 (GBK)，其他返回 UTF-8
+_SYS_ENCODING = locale.getpreferredencoding(do_setlocale=False) or "utf-8"
+
+
+def _safe_decode(data: bytes) -> str:
+    """尝试系统编码，失败则用 UTF-8 兜底。"""
+    try:
+        return data.decode(_SYS_ENCODING)
+    except (UnicodeDecodeError, LookupError):
+        return data.decode("utf-8", errors="replace")
 
 
 class ExecuteTool(Tool):
@@ -27,8 +39,8 @@ class ExecuteTool(Tool):
                 proc.communicate(), timeout=EXECUTE_TIMEOUT
             )
             if proc.returncode != 0:
-                return f"错误（退出码 {proc.returncode}）: {stderr.decode(errors='replace').strip()}"
-            return stdout.decode(errors="replace").strip() or "OK"
+                return f"错误（退出码 {proc.returncode}）: {_safe_decode(stderr).strip()}"
+            return _safe_decode(stdout).strip() or "OK"
         except asyncio.TimeoutError:
             return f"错误：命令超时（{EXECUTE_TIMEOUT}s）: {cmd}"
         except Exception as e:

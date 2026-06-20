@@ -1,8 +1,19 @@
 """搜索工具——按内容 grep 或按文件名 glob。"""
 import asyncio
+import locale
 import re
 from pathlib import Path
 from koda.tools.base import Tool
+
+_SYS_ENCODING = locale.getpreferredencoding(do_setlocale=False) or "utf-8"
+
+
+def _read_text(path: Path) -> str:
+    """尝试系统编码读取，失败回退 UTF-8。"""
+    try:
+        return path.read_text(encoding=_SYS_ENCODING)
+    except (UnicodeDecodeError, LookupError):
+        return path.read_text(encoding="utf-8", errors="replace")
 
 
 class SearchTool(Tool):
@@ -45,7 +56,7 @@ class SearchTool(Tool):
             if not f.is_file():
                 continue
             try:
-                for i, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
+                for i, line in enumerate(_read_text(f).splitlines(), 1):
                     if compiled.search(line):
                         results.append(f"{f}:{i}: {line.strip()}")
             except Exception:
