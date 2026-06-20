@@ -38,11 +38,7 @@ class AgentLoop:
             self.renderer.render_tool_call(tc.name, tc.args)
         try:
             tool = self.tools.route(tc.name)
-            if self.renderer:
-                with self.renderer.tool_spinner(f"{tc.name} 执行中..."):
-                    result_text = await tool.execute(**tc.args)
-            else:
-                result_text = await tool.execute(**tc.args)
+            result_text = await tool.execute(**tc.args)
         except Exception as e:
             result_text = f"错误: {e}"
         is_error = "错误" in result_text or "Error" in result_text

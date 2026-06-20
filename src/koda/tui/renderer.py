@@ -4,7 +4,6 @@ import sys
 from contextlib import contextmanager
 from rich.console import Console
 from rich.markdown import Markdown
-from rich.panel import Panel
 from rich.status import Status
 from rich.syntax import Syntax
 
@@ -13,6 +12,22 @@ ANSI_BOLD = "\033[1m"
 ANSI_BOLD_OFF = "\033[22m"
 ANSI_REVERSE = "\033[7m"
 ANSI_REVERSE_OFF = "\033[27m"
+
+
+def _summarize_args(args: dict) -> str:
+    """将工具参数简化为一行摘要。优先显示最有辨识度的值。"""
+    # 单参数工具：直接显示值
+    if len(args) == 1:
+        return list(args.values())[0][:80]
+    # 多参数工具：key=value 列表
+    parts = [f"{k}={v!r}"[:40] for k, v in args.items()]
+    return ", ".join(parts)[:100]
+
+
+def _summarize_result(result: str) -> str:
+    """将工具结果简化为一行摘要。"""
+    first_line = result.split("\n")[0][:80]
+    return first_line
 
 
 class RichRenderer:
@@ -45,18 +60,17 @@ class RichRenderer:
         sys.stdout.flush()
 
     def render_tool_call(self, name: str, args: dict) -> None:
-        """显示工具调用面板（工具名 + 参数）。"""
-        args_str = ", ".join(f"{k}={v!r}" for k, v in args.items())
-        self.console.print(Panel(
-            f"[bold cyan]{name}[/bold cyan]({args_str})",
-            title="🔧 工具调用",
-        ))
+        """显示单行工具调用开始（无面板）。"""
+        args_str = _summarize_args(args)
+        self.console.print(f"[bold cyan]⏳ {name}[/bold cyan] [dim]{args_str}[/dim]")
 
     def render_tool_result(self, result: str, is_error: bool = False) -> None:
-        """显示工具执行结果面板（绿色成功 / 红色错误）。"""
-        style = "red" if is_error else "green"
-        preview = result[:200] + ("..." if len(result) > 200 else "")
-        self.console.print(Panel(preview, title="📋 工具结果", border_style=style))
+        """显示单行工具结果（成功 ✓ / 失败 ✗）。"""
+        summary = _summarize_result(result)
+        if is_error:
+            self.console.print(f"[red]✗[/red] [dim]{summary}[/dim]")
+        else:
+            self.console.print(f"[green]✓[/green] [dim]{summary}[/dim]")
 
     def render_status(self, text: str) -> None:
         """显示灰色状态信息。"""

@@ -62,10 +62,6 @@ class FakeRenderer:
     def render_status(self, text: str):
         pass
 
-    def tool_spinner(self, text: str):
-        from contextlib import nullcontext
-        return nullcontext()
-
 
 async def test_agent_loop_流式调用工具后返回文本():
     provider = FakeStreamingProvider()
