@@ -1,11 +1,18 @@
 """基于 Rich 的终端渲染器，用于 Agent 输出。"""
+import re
 import sys
 from contextlib import contextmanager
 from rich.console import Console
-from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.status import Status
+from rich.syntax import Syntax
+
+# ANSI 转义序列
+ANSI_BOLD = "\033[1m"
+ANSI_BOLD_OFF = "\033[22m"
+ANSI_REVERSE = "\033[7m"
+ANSI_REVERSE_OFF = "\033[27m"
 
 
 class RichRenderer:
@@ -18,20 +25,19 @@ class RichRenderer:
 
     @contextmanager
     def stream_live(self):
-        """上下文管理器：提供 Live Markdown 实时渲染。
+        """上下文管理器：增量 Markdown 流式渲染。
 
         用法：
             with renderer.stream_live() as add_token:
                 add_token("**粗体**")
                 add_token(" 后续文本")
-        每调用 add_token 时，Live 面板立即更新渲染后的 Markdown。
+
+        逐 token 解析，已闭合的格式区间立即用 ANSI 渲染输出，
+        未闭合的保留在缓冲区。支持 **粗体**、`行内代码`、``` 代码块 ```。
         """
-        buffer = [""]
-        with Live(Markdown(""), console=self.console, refresh_per_second=8) as live:
-            def add_token(text: str) -> None:
-                buffer[0] += text
-                live.update(Markdown(buffer[0]))
-            yield add_token
+        renderer = _IncRenderer(self.console)
+        yield renderer.add_token
+        renderer.finish()
 
     def print_stream_token(self, text: str) -> None:
         """打印流式 token 到 stdout 并立即刷新（无格式，用于回退路径）。"""
@@ -69,3 +75,82 @@ class RichRenderer:
             yield
         finally:
             status.stop()
+
+
+class _IncRenderer:
+    """增量 Markdown 流式渲染器。
+
+    逐 token 输入，用正则扫描缓冲区中已闭合的格式区间，
+    立即渲染输出。未闭合的格式标记保留在缓冲区直到闭合或 finish()。
+    """
+
+    def __init__(self, console: Console):
+        self._console = console
+        self._buffer = ""
+
+    def add_token(self, text: str) -> None:
+        """处理一个 token，尽可能渲染已闭合的格式。"""
+        self._buffer += text
+        self._try_flush()
+
+    def finish(self) -> None:
+        """流式结束，渲染剩余缓冲区为纯文本。"""
+        self._try_flush()
+        if self._buffer:
+            _write(self._buffer)
+            self._buffer = ""
+
+    # ------------------------------------------------------------------
+    # 内部方法
+    # ------------------------------------------------------------------
+
+    def _try_flush(self) -> None:
+        """反复从缓冲区开头匹配并输出完整格式，直到无法继续。"""
+        for _ in range(100):  # 安全上限，防止死循环
+            before = len(self._buffer)
+            self._match_one()
+            if len(self._buffer) == before:
+                break
+
+    def _match_one(self) -> None:
+        """尝试匹配缓冲区开头的格式或纯文本，输出后缩减缓冲区。"""
+        if not self._buffer:
+            return
+
+        # 1) 粗体 **...**
+        m = re.match(r"\*\*(.+?)\*\*", self._buffer)
+        if m:
+            _write(f"{ANSI_BOLD}{m[1]}{ANSI_BOLD_OFF}")
+            self._buffer = self._buffer[m.end():]
+            return
+
+        # 2) 代码块 ```lang\n...\n```
+        m = re.match(r"```(\w*)\n(.*?)\n```", self._buffer, re.DOTALL)
+        if m:
+            lang = m[1] or "text"
+            code = m[2]
+            self._console.print(Syntax(code, lang))
+            self._buffer = self._buffer[m.end():]
+            return
+
+        # 3) 行内代码 `...`
+        m = re.match(r"`([^`\n]+)`", self._buffer)
+        if m:
+            _write(f"{ANSI_REVERSE}{m[1]}{ANSI_REVERSE_OFF}")
+            self._buffer = self._buffer[m.end():]
+            return
+
+        # 4) 安全纯文本：直到下一个 * 或 ` 之前的所有字符
+        m = re.match(r"[^*`]+", self._buffer)
+        if m:
+            _write(m[0])
+            self._buffer = self._buffer[m.end():]
+            return
+
+        # 缓冲区以 * 或 ` 开头，但不是完整格式 → 保留等待更多 token
+
+
+def _write(text: str) -> None:
+    """写 stdout 并立即刷新。"""
+    sys.stdout.write(text)
+    sys.stdout.flush()
