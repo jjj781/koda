@@ -11,6 +11,7 @@ from koda.tools.read_file import ReadFileTool
 from koda.tools.write_file import WriteFileTool
 from koda.tools.execute import ExecuteTool
 from koda.tools.search import SearchTool
+from koda.tools.spawn_agent import SpawnAgentTool
 from koda.tui.renderer import RichRenderer
 
 
@@ -71,17 +72,18 @@ def main() -> None:
         print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。")
         return
 
-    tools = ToolRegistry()
-    tools.register(ReadFileTool())
-    tools.register(WriteFileTool())
-    tools.register(ExecuteTool())
-    tools.register(SearchTool())
-
     provider = create_provider(config)
     if provider is None:
         return
 
     renderer = RichRenderer()
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+    tools.register(SpawnAgentTool(provider=provider, tools=tools, renderer=renderer))
+
     loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
 
     print(f"Koda2 ({provider_name}) 就绪。输入 'quit' 退出。")

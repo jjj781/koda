@@ -1,0 +1,77 @@
+from koda.agent.sub_agent import run_sub_agent, _make_sub_tools
+from koda.tools.base import ToolRegistry
+from koda.llm.types import Message, ToolCall
+
+
+class TwoStepProvider:
+    """模拟子 Agent：第一轮调用工具，第二轮回复文本。"""
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, messages, tools):
+        self.calls += 1
+        if self.calls == 1:
+            return Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="1", name="echo", args={"text": "hi"})],
+            )
+        return Message(role="assistant", content="子 Agent 完成。")
+
+
+class EchoTool:
+    name = "echo"
+    description = "回显"
+    parameters = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+    async def execute(self, text=""):
+        return f"ECHO: {text}"
+
+
+def _registry_with_echo():
+    r = ToolRegistry()
+    r.register(EchoTool())
+    return r
+
+
+async def test_run_sub_agent_走完工具循环():
+    """子 Agent 内部完成 工具调用→执行→再回复 的两轮循环。"""
+    provider = TwoStepProvider()
+    tools = _registry_with_echo()
+    result = await run_sub_agent("做任务", provider, tools, renderer=None)
+    assert result == "子 Agent 完成。"
+    assert provider.calls == 2  # 第一轮 tool_call，第二轮纯文本
+
+
+def test_make_sub_tools_默认排除_spawn_agent():
+    """即便父注册表含 spawn_agent，子工具集也应排除它（防递归）。"""
+    class FakeSpawn:
+        name = "spawn_agent"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    parent = ToolRegistry()
+    parent.register(EchoTool())
+    parent.register(FakeSpawn())
+
+    sub = _make_sub_tools(parent, allowed=None)
+    schemas = sub.get_schemas()
+    names = [s["name"] for s in schemas]
+    assert "echo" in names
+    assert "spawn_agent" not in names
+
+
+def test_make_sub_tools_白名单进一步收窄():
+    class Other:
+        name = "other"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    parent = ToolRegistry()
+    parent.register(EchoTool())
+    parent.register(Other())
+
+    sub = _make_sub_tools(parent, allowed=["echo"])
+    names = [s["name"] for s in sub.get_schemas()]
+    assert names == ["echo"]
