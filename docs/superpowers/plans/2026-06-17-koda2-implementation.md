@@ -2304,18 +2304,45 @@ git commit -m "feat: 添加 --provider claude/openai/local 切换支持"
 
 **涉及文件：** 2 个新建，1 个修改。
 
-### 任务 5.1：子 Agent 生成工具
+> **设计要点（本次修订新增）：**
+> - **工具子集隔离**：子 Agent 默认**不**继承 `spawn_agent` 自身（防止子→孙无限递归），通过 `allowed_tools` 白名单配置可用工具子集。设计文档要求的"可配置可用工具子集"在此落实。
+> - **renderer 隔离**：并行执行时多个子 Agent 共享同一个 `stdout`/`Console` 会交错。子 Agent 用**独立的静默 renderer**（`SilentRenderer`），结果回传主 Agent 后由主 Agent 统一渲染，避免 token/面板交错。
+> - **CLI 接入**：本切片即注册 `SpawnAgentTool`，使 `python -m koda` 里主 Agent 真的能用它——满足切片验证标准"主 Agent 分派两个子任务并行完成"，不推迟到切片 6。
+> - **保留**：子 Agent 独立 message history（`AgentLoop` 自带）、共享同一 provider、共享 ToolRegistry 实例（仅过滤可见子集）。
+
+### 任务 5.1：子 Agent 生成工具（含工具子集隔离 + CLI 接入）
 
 **文件：**
 - 新建：`src/koda/agent/sub_agent.py`
 - 新建：`src/koda/tools/spawn_agent.py`
+- 修改：`src/koda/cli.py`
+- 新建：`tests/test_sub_agent.py`
 
 - [ ] **步骤 1：编写 `src/koda/agent/sub_agent.py`**
 
 ```python
-"""子 Agent——独立的 AgentLoop 实例，用于并行工作。"""
-import asyncio
+"""子 Agent——独立的 AgentLoop 实例，用于并行工作。
+
+子 Agent 与主 Agent 共享 provider，但拥有独立的 message history。
+默认使用过滤后的工具子集（排除 spawn_agent 自身以防递归）。
+"""
 from koda.agent.loop import AgentLoop
+from koda.tools.base import ToolRegistry
+
+
+def _make_sub_tools(parent_tools: ToolRegistry, allowed: list[str] | None) -> ToolRegistry:
+    """从父 ToolRegistry 构建子 Agent 可用的工具子集。
+
+    - allowed=None：继承父工具，但排除 'spawn_agent'（防子→孙递归）。
+    - allowed=['read_file','search']：仅保留白名单中的工具（同样排除 spawn_agent）。
+    """
+    sub = ToolRegistry()
+    for tool in parent_tools._tools.values():
+        if tool.name == "spawn_agent":
+            continue
+        if allowed is None or tool.name in allowed:
+            sub.register(tool)
+    return sub
 
 
 async def run_sub_agent(
@@ -2323,16 +2350,26 @@ async def run_sub_agent(
     provider,
     tools,
     renderer,
+    allowed_tools: list[str] | None = None,
 ) -> str:
-    """创建独立的 Agent 循环并运行到完成。"""
-    sub_loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+    """创建独立的 Agent 循环并运行到完成。
+
+    - tools：父 ToolRegistry，内部按 allowed_tools 过滤为子集。
+    - renderer：建议传静默 renderer（如 SilentRenderer），避免与主 Agent 输出交错。
+    """
+    sub_tools = _make_sub_tools(tools, allowed_tools)
+    sub_loop = AgentLoop(provider=provider, tools=sub_tools, renderer=renderer)
     return await sub_loop.run(task)
 ```
 
 - [ ] **步骤 2：编写 `src/koda/tools/spawn_agent.py`**
 
 ```python
-"""子 Agent 生成工具——为并行任务创建独立的 Agent 循环。"""
+"""子 Agent 生成工具——为独立/并行子任务创建独立的 Agent 循环。
+
+子 Agent 默认继承父工具但排除 spawn_agent 自身（防递归）。
+可选 allowed_tools 白名单进一步收窄子 Agent 可用工具。
+"""
 import asyncio
 from koda.tools.base import Tool
 
@@ -2340,19 +2377,19 @@ from koda.tools.base import Tool
 class SpawnAgentTool(Tool):
     name = "spawn_agent"
     description = (
-        "生成一个子 Agent 独立完成一项任务。"
-        "用于并行、独立的子任务。返回执行结果。"
+        "生成子 Agent 独立完成一项任务，用于可并行的独立子任务。"
+        "子 Agent 拥有独立上下文，默认不可再生成子 Agent（防递归）。"
+        "返回执行结果字符串。"
     )
     parameters = {
         "type": "object",
         "properties": {
-            "task": {"type": "string", "description": "子 Agent 的任务描述"},
+            "task": {"type": "string", "description": "单个子 Agent 的任务描述"},
         },
         "required": ["task"],
     }
 
     def __init__(self, provider, tools, renderer):
-        super().__init__()
         self._provider = provider
         self._tools = tools
         self._renderer = renderer
@@ -2363,62 +2400,179 @@ class SpawnAgentTool(Tool):
             task=task,
             provider=self._provider,
             tools=self._tools,
-            renderer=self._renderer,
+            renderer=None,  # 子 Agent 静默执行，结果由主 Agent 渲染
+            allowed_tools=None,
         )
         return result
 ```
 
-- [ ] **步骤 3：编写子 Agent 测试**
+> **关键点：** 子 Agent 永远以 `renderer=None` 运行，避免与主 Agent 的 `stdout` 交错。主 Agent 在 `_execute_tool` 里已经会 `render_tool_call` / `render_tool_result`，子 Agent 的最终文本结果会作为 `SpawnAgentTool` 的返回值被主 Agent 渲染——无需子 Agent 自己打印。
+
+- [ ] **步骤 3：修改 `src/koda/cli.py` 注册 `SpawnAgentTool`**
+
+在现有 `import` 区追加，并在工具注册块加入 `SpawnAgentTool`：
+
+```python
+# import 区追加：
+from koda.tools.spawn_agent import SpawnAgentTool
+
+# main() 内，tools 注册块改为：
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+    tools.register(SpawnAgentTool(provider=None, tools=tools, renderer=renderer))
+    # 注意：provider 稍后在 create_provider 后回填，见下
+
+# 由于 SpawnAgentTool 需要 provider，而 provider 在 tools 之后创建，
+# 把 tools 注册移到 provider 创建之后，或创建后回填。
+```
+
+为避免循环依赖与顺序问题，推荐调整 `main()` 顺序：**先建 provider，再建 tools（传入 provider）**：
+
+```python
+    provider = create_provider(config)
+    if provider is None:
+        return
+
+    renderer = RichRenderer()
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+    tools.register(SpawnAgentTool(provider=provider, tools=tools, renderer=renderer))
+
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+```
+
+> 这样 `SpawnAgentTool` 在创建时拿到真实 provider，子 Agent 用同一 provider。
+
+- [ ] **步骤 4：编写子 Agent 测试**
 
 创建 `tests/test_sub_agent.py`：
 
 ```python
-from koda.agent.sub_agent import run_sub_agent
-from koda.llm.types import Message
+from koda.agent.sub_agent import run_sub_agent, _make_sub_tools
+from koda.tools.base import ToolRegistry
+from koda.llm.types import Message, ToolCall
 
 
-class FakeProvider:
+class TwoStepProvider:
+    """模拟子 Agent：第一轮调用工具，第二轮回复文本。"""
+    def __init__(self):
+        self.calls = 0
+
     async def chat(self, messages, tools):
-        return Message(role="assistant", content=f"已完成: {messages[-1].content}")
+        self.calls += 1
+        if self.calls == 1:
+            return Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="1", name="echo", args={"text": "hi"})],
+            )
+        return Message(role="assistant", content="子 Agent 完成。")
 
 
-class FakeRegistry:
-    def get_schemas(self):
-        return []
-    def route(self, name):
-        raise KeyError(name)
+class EchoTool:
+    name = "echo"
+    description = "回显"
+    parameters = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+    async def execute(self, text=""):
+        return f"ECHO: {text}"
 
 
+def _registry_with_echo():
+    r = ToolRegistry()
+    r.register(EchoTool())
+    return r
 
-async def test_run_sub_agent_完成任务():
-    provider = FakeProvider()
-    tools = FakeRegistry()
-    result = await run_sub_agent("做任务 X", provider, tools, renderer=None)
-    assert "已完成" in result
-    assert "做任务 X" in result
+
+async def test_run_sub_agent_走完工具循环():
+    """子 Agent 内部完成 工具调用→执行→再回复 的两轮循环。"""
+    provider = TwoStepProvider()
+    tools = _registry_with_echo()
+    result = await run_sub_agent("做任务", provider, tools, renderer=None)
+    assert result == "子 Agent 完成。"
+    assert provider.calls == 2  # 第一轮 tool_call，第二轮纯文本
+
+
+def test_make_sub_tools_默认排除_spawn_agent():
+    """即便父注册表含 spawn_agent，子工具集也应排除它（防递归）。"""
+    class FakeSpawn:
+        name = "spawn_agent"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    parent = ToolRegistry()
+    parent.register(EchoTool())
+    parent.register(FakeSpawn())
+
+    sub = _make_sub_tools(parent, allowed=None)
+    schemas = sub.get_schemas()
+    names = [s["name"] for s in schemas]
+    assert "echo" in names
+    assert "spawn_agent" not in names
+
+
+def test_make_sub_tools_白名单进一步收窄():
+    class Other:
+        name = "other"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    parent = ToolRegistry()
+    parent.register(EchoTool())
+    parent.register(Other())
+
+    sub = _make_sub_tools(parent, allowed=["echo"])
+    names = [s["name"] for s in sub.get_schemas()]
+    assert names == ["echo"]
 ```
 
-- [ ] **步骤 4：运行测试确认通过**
+- [ ] **步骤 5：运行测试确认通过**
 
 执行：`pytest tests/test_sub_agent.py -v`
-预期：通过
+预期：3 PASS（工具循环 + 防递归过滤 + 白名单收窄）
 
-- [ ] **步骤 5：提交**
+- [ ] **步骤 6：端到端手动烟雾测试**
+
+执行：`python -m koda`（需设置有效的 ANTHROPIC_API_KEY）
+
+输入："请用 spawn_agent 工具，让子 Agent 读取 src/koda/config.py 并总结它的作用"
+
+预期：
+1. 主 Agent 调用 `spawn_agent(task="...")`
+2. 子 Agent 内部静默调用 `read_file` 读取文件
+3. 子 Agent 返回总结文本
+4. 主 Agent 把子 Agent 结果作为 `spawn_agent` 工具结果渲染，并最终给出回复
+
+验证：`/help` 无此命令属正常（本切片未加）；`quit` 正常退出。
+
+- [ ] **步骤 7：提交**
 
 ```bash
-git add src/koda/agent/sub_agent.py src/koda/tools/spawn_agent.py tests/test_sub_agent.py
-git commit -m "feat: 添加子 Agent 生成工具和执行器"
+git add src/koda/agent/sub_agent.py src/koda/tools/spawn_agent.py src/koda/cli.py tests/test_sub_agent.py
+git commit -m "feat: 添加子 Agent 生成工具（工具子集隔离 + CLI 接入）"
 ```
 
-### 任务 5.2：并行子 Agent 执行
+### 任务 5.2：并行子 Agent 执行（含 renderer 隔离）
 
 **文件：**
 - 修改：`src/koda/tools/spawn_agent.py`
+- 新建：`tests/test_spawn_agent.py`
 
-- [ ] **步骤 1：更新 `SpawnAgentTool` 支持多任务并行**
+- [ ] **步骤 1：更新 `SpawnAgentTool` 支持 `tasks` 并行**
 
 ```python
-"""子 Agent 生成工具——为并行任务创建独立的 Agent 循环。"""
+"""子 Agent 生成工具——为独立/并行子任务创建独立的 Agent 循环。
+
+子 Agent 默认继承父工具但排除 spawn_agent 自身（防递归）。
+并行执行时各子 Agent 静默运行（renderer=None），结果汇总后由主 Agent 渲染。
+"""
 import asyncio
 from koda.tools.base import Tool
 
@@ -2426,8 +2580,10 @@ from koda.tools.base import Tool
 class SpawnAgentTool(Tool):
     name = "spawn_agent"
     description = (
-        "生成子 Agent 并行独立执行任务。"
-        "传入 'tasks' 列表实现并行执行。每个子 Agent 分别返回结果。"
+        "生成子 Agent 独立完成任务。"
+        "传入 'task' 执行单个子任务，传入 'tasks' 列表则并行执行多个子任务。"
+        "每个子 Agent 拥有独立上下文，默认不可再生成子 Agent。"
+        "返回各子 Agent 的执行结果。"
     )
     parameters = {
         "type": "object",
@@ -2436,14 +2592,13 @@ class SpawnAgentTool(Tool):
             "tasks": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "多个并行执行的任务",
+                "description": "多个并行执行的任务列表",
             },
         },
         "required": [],
     }
 
     def __init__(self, provider, tools, renderer):
-        super().__init__()
         self._provider = provider
         self._tools = tools
         self._renderer = renderer
@@ -2456,10 +2611,15 @@ class SpawnAgentTool(Tool):
             return "错误：请提供 'task' 或 'tasks' 参数。"
 
         if len(task_list) == 1:
-            return await run_sub_agent(task_list[0], self._provider, self._tools, self._renderer)
+            return await run_sub_agent(
+                task_list[0], self._provider, self._tools,
+                renderer=None, allowed_tools=None,
+            )
 
+        # 并行执行：各子 Agent 静默运行，避免输出交错。
         coros = [
-            run_sub_agent(t, self._provider, self._tools, self._renderer)
+            run_sub_agent(t, self._provider, self._tools,
+                          renderer=None, allowed_tools=None)
             for t in task_list
         ]
         results = await asyncio.gather(*coros, return_exceptions=True)
@@ -2473,19 +2633,23 @@ class SpawnAgentTool(Tool):
         return "\n\n".join(output_parts)
 ```
 
+> **与 5.1 单任务版的差异：** 仅扩展 `tasks` 数组路径；renderer 始终为 `None`（单任务和并行一致），由主 Agent 统一渲染。
+
 - [ ] **步骤 2：编写并行测试**
 
 创建 `tests/test_spawn_agent.py`：
 
 ```python
-import asyncio
 from koda.tools.spawn_agent import SpawnAgentTool
+from koda.tools.base import ToolRegistry
 from koda.llm.types import Message
 
 
-class FakeProvider:
+class EchoContentProvider:
+    """把用户输入原样回显，模拟子 Agent 完成任务。"""
     async def chat(self, messages, tools):
-        return Message(role="assistant", content=f"完成: {messages[-1].content}")
+        last = messages[-1].content or ""
+        return Message(role="assistant", content=f"完成: {last}")
 
 
 class FakeRegistry:
@@ -2495,34 +2659,85 @@ class FakeRegistry:
         raise KeyError(name)
 
 
-
 async def test_spawn_agent_单个任务():
-    tool = SpawnAgentTool(FakeProvider(), FakeRegistry(), None)
+    tool = SpawnAgentTool(EchoContentProvider(), FakeRegistry(), None)
     result = await tool.execute(task="修复 bug")
     assert "完成" in result
 
 
-
 async def test_spawn_agent_并行多任务():
-    tool = SpawnAgentTool(FakeProvider(), FakeRegistry(), None)
+    tool = SpawnAgentTool(EchoContentProvider(), FakeRegistry(), None)
     result = await tool.execute(tasks=["任务 A", "任务 B", "任务 C"])
     assert "子 Agent 1" in result
     assert "子 Agent 2" in result
     assert "子 Agent 3" in result
     assert "完成: 任务 A" in result
     assert "完成: 任务 B" in result
+
+
+async def test_spawn_agent_并行子_agent_不持有_spawn_agent():
+    """并行子 Agent 的工具集必须不含 spawn_agent（防子→孙递归）。"""
+    class CaptureSchemasProvider:
+        def __init__(self):
+            self.seen_names = []
+        async def chat(self, messages, tools):
+            self.seen_names = [t["name"] for t in tools]
+            return Message(role="assistant", content="ok")
+
+    class FakeSpawnTool:
+        name = "spawn_agent"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    class SafeTool:
+        name = "read_file"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    reg = ToolRegistry()
+    reg.register(SafeTool())
+    reg.register(FakeSpawnTool())
+
+    cap = CaptureSchemasProvider()
+    tool = SpawnAgentTool(cap, reg, None)
+    await tool.execute(tasks=["t1", "t2"])
+    # 并行执行时每个子 Agent 看到的工具都不应含 spawn_agent
+    assert "spawn_agent" not in cap.seen_names
+    assert "read_file" in cap.seen_names
+
+
+async def test_spawn_agent_无参数时返回错误():
+    tool = SpawnAgentTool(EchoContentProvider(), FakeRegistry(), None)
+    result = await tool.execute()
+    assert "错误" in result
 ```
 
 - [ ] **步骤 3：运行测试确认通过**
 
 执行：`pytest tests/test_spawn_agent.py -v`
-预期：2 PASS
+预期：4 PASS
 
-- [ ] **步骤 4：提交**
+- [ ] **步骤 4：端到端手动烟雾测试（满足切片验证标准）**
+
+执行：`python -m koda`（需设置有效的 ANTHROPIC_API_KEY）
+
+输入："请用 spawn_agent 工具并行完成两个独立子任务：1) 统计 src/koda 目录下 .py 文件数量；2) 读取 pyproject.toml 并告诉我项目名。"
+
+预期：
+1. 主 Agent 调用 `spawn_agent(tasks=["...", "..."])`
+2. 两个子 Agent **并行**执行（终端不出现交错——子 Agent 静默）
+3. 主 Agent 收到形如 `[子 Agent 1] ... [子 Agent 2] ...` 的汇总结果
+4. 主 Agent 基于汇总给出最终回复
+
+验证：这正是设计文档 slice 5 验证标准"主 Agent 分派两个子任务并行完成"。
+
+- [ ] **步骤 5：提交**
 
 ```bash
 git add src/koda/tools/spawn_agent.py tests/test_spawn_agent.py
-git commit -m "feat: 添加并行子 Agent 执行，基于 asyncio.gather"
+git commit -m "feat: 添加并行子 Agent 执行，子 Agent 静默运行避免输出交错"
 ```
 
 ---
@@ -2918,6 +3133,7 @@ def create_provider(config: dict):
 
 
 def create_tools(provider, renderer) -> ToolRegistry:
+    """构造工具注册表。SpawnAgentTool 自切片 5 起已注册，此处抽出为函数以便复用。"""
     tools = ToolRegistry()
     tools.register(ReadFileTool())
     tools.register(WriteFileTool())
@@ -3152,14 +3368,14 @@ git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
 | tools/execute | `tests/test_tools_execute.py` | 3 |
 | tools/search | `tests/test_tools_search.py` | 3 |
 | agent/loop | `tests/test_agent_loop.py` | 4 |
-| agent/sub_agent | `tests/test_sub_agent.py` | 1 |
-| tools/spawn_agent | `tests/test_spawn_agent.py` | 2 |
+| agent/sub_agent | `tests/test_sub_agent.py` | 3 |
+| tools/spawn_agent | `tests/test_spawn_agent.py` | 4 |
 | tui/renderer | `tests/test_tui_renderer.py` | 19 |
 | streaming | `tests/test_streaming.py` | 4 |
 | permissions | `tests/test_permissions.py` | 2 |
 | session history | `tests/test_session_history.py` | 1 |
 | integration | `tests/test_integration.py` | 2 |
-| **合计** | | **65** |
+| **合计** | | **69** |
 
 ---
 
@@ -3192,8 +3408,8 @@ git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
           └─► 任务 4.3（CLI 切换）
 
 切片 5（子 Agent）────────────────────────────────────────────────►
-  任务 5.1（sub_agent + spawn_agent 工具）
-    └─► 任务 5.2（并行执行）
+  任务 5.1（sub_agent + spawn_agent 工具 + 工具子集隔离 + CLI 接入）
+    └─► 任务 5.2（并行执行 + renderer 静默隔离）
 
 切片 6（打磨）────────────────────────────────────────────────────►
   任务 6.1（会话历史）
