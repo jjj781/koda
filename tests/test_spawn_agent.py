@@ -40,9 +40,9 @@ async def test_spawn_agent_并行子_agent_不持有_spawn_agent():
     """并行子 Agent 的工具集必须不含 spawn_agent（防子→孙递归）。"""
     class CaptureSchemasProvider:
         def __init__(self):
-            self.seen_names = []
+            self.seen_names_per_call = []
         async def chat(self, messages, tools):
-            self.seen_names = [t["name"] for t in tools]
+            self.seen_names_per_call.append([t["name"] for t in tools])
             return Message(role="assistant", content="ok")
 
     class FakeSpawnTool:
@@ -65,8 +65,10 @@ async def test_spawn_agent_并行子_agent_不持有_spawn_agent():
     tool = SpawnAgentTool(cap, reg)
     await tool.execute(tasks=["t1", "t2"])
     # 并行执行时每个子 Agent 看到的工具都不应含 spawn_agent
-    assert "spawn_agent" not in cap.seen_names
-    assert "read_file" in cap.seen_names
+    assert len(cap.seen_names_per_call) == 2
+    for names in cap.seen_names_per_call:
+        assert "spawn_agent" not in names
+        assert "read_file" in names
 
 
 async def test_spawn_agent_无参数时返回错误():

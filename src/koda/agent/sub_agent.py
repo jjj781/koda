@@ -32,7 +32,7 @@ async def run_sub_agent(
     """创建独立的 Agent 循环并运行到完成。
 
     - tools：父 ToolRegistry，内部按 allowed_tools 过滤为子集。
-    - renderer：建议传静默 renderer（如 SilentRenderer），避免与主 Agent 输出交错。
+    - renderer：建议传 None（静默），避免与主 Agent 输出交错。
     """
     sub_tools = _make_sub_tools(tools, allowed_tools)
     sub_loop = AgentLoop(provider=provider, tools=sub_tools, renderer=renderer)
