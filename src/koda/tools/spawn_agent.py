@@ -3,7 +3,6 @@
 子 Agent 默认继承父工具但排除 spawn_agent 自身（防递归）。
 可选 allowed_tools 白名单进一步收窄子 Agent 可用工具。
 """
-import asyncio
 from koda.tools.base import Tool
 
 
@@ -22,10 +21,9 @@ class SpawnAgentTool(Tool):
         "required": ["task"],
     }
 
-    def __init__(self, provider, tools, renderer):
+    def __init__(self, provider, tools):
         self._provider = provider
         self._tools = tools
-        self._renderer = renderer
 
     async def execute(self, task: str) -> str:
         from koda.agent.sub_agent import run_sub_agent

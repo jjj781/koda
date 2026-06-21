@@ -82,7 +82,7 @@ def main() -> None:
     tools.register(WriteFileTool())
     tools.register(ExecuteTool())
     tools.register(SearchTool())
-    tools.register(SpawnAgentTool(provider=provider, tools=tools, renderer=renderer))
+    tools.register(SpawnAgentTool(provider=provider, tools=tools))
 
     loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
 
