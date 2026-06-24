@@ -72,7 +72,7 @@ async def test_agent_loop_流式调用工具后返回文本():
     result = await loop.run("cat hello")
     assert result == "已获取文件，完成。"
     assert provider.call_count == 2
-    assert len(loop.messages) == 4  # user, assistant(tool_calls), tool_result, assistant(final)
+    assert len(loop.messages) == 5  # system, user, assistant(tool_calls), tool_result, assistant(final)
     # 验证流式 token 被正确传递
     assert "让我查一下..." in "".join(renderer.stream_tokens)
     assert "已获取文件" in "".join(renderer.stream_tokens)
@@ -100,7 +100,7 @@ async def test_agent_loop_无流式时回退_chat():
     loop = AgentLoop(PlainProvider(), PlainTools(), renderer=None)
     result = await loop.run("hi")
     assert result == "你好！"
-    assert len(loop.messages) == 2  # user, assistant
+    assert len(loop.messages) == 3  # system, user, assistant
 
 
 async def test_agent_loop_流式纯文本无工具调用():

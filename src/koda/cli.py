@@ -15,6 +15,8 @@ from koda.tools.search import SearchTool
 from koda.tools.spawn_agent import SpawnAgentTool
 from koda.tui.renderer import RichRenderer
 
+from koda.prompts.loader import load_default_prompts
+
 VERSION = "0.1.0"
 
 
@@ -75,6 +77,10 @@ def main() -> None:
         "-p", "--prompt", default=None,
         help="单次提示词（非交互模式）",
     )
+    parser.add_argument(
+        "--task", default=None,
+        help="显式选择任务提示词（如 implement/refactor/debug）",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -97,26 +103,43 @@ def main() -> None:
 
     renderer = RichRenderer()
     tools = create_tools(provider)
+    prompt_composer = load_default_prompts()
 
-    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer, prompt_composer=prompt_composer)
+
+    explicit_task = args.task
 
     if args.prompt:
-        response = asyncio.run(loop.run(args.prompt))
+        response = asyncio.run(loop.run(args.prompt, explicit_task=explicit_task))
         renderer.print_markdown(response)
         return
 
-    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出。")
+    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
     while True:
         try:
             user_input = input("\n> ")
         except (EOFError, KeyboardInterrupt):
             print()
             break
-        if user_input.strip() == "quit":
+        stripped = user_input.strip()
+        if stripped == "quit":
             break
-        if not user_input.strip():
+        if not stripped:
             continue
-        response = asyncio.run(loop.run(user_input))
+        if stripped.startswith("/mode "):
+            explicit_task = stripped.split(None, 1)[1]
+            print(f"已切换任务模式: {explicit_task}")
+            continue
+        if stripped == "/help":
+            print("可用命令：")
+            print("  quit              退出")
+            print("  /mode <task>      切换任务模式")
+            print("  /help             显示此帮助")
+            print("可用任务模式：")
+            for name in prompt_composer.list_tasks():
+                print(f"  {name}")
+            continue
+        response = asyncio.run(loop.run(user_input, explicit_task=explicit_task))
         _print_response(provider, response)
 
 

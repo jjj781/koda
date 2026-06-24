@@ -41,7 +41,7 @@ async def test_agent_loop_调用工具后回复文本():
     result = await loop.run("cat hello")
     assert result == "已获取文件，完成。"
     assert provider.call_count == 2
-    assert len(loop.messages) == 4  # user, assistant(tool_calls), tool_result, assistant(final)
+    assert len(loop.messages) == 5  # system, user, assistant(tool_calls), tool_result, assistant(final)
 
 
 async def test_agent_loop_无工具调用时直接返回文本():
@@ -53,7 +53,7 @@ async def test_agent_loop_无工具调用时直接返回文本():
     loop = AgentLoop(provider=DirectProvider(), tools=tools, renderer=None)
     result = await loop.run("hi")
     assert result == "你好！"
-    assert len(loop.messages) == 2  # user, assistant
+    assert len(loop.messages) == 3  # system, user, assistant
 
 
 class NoopTools:

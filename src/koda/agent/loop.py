@@ -1,6 +1,8 @@
 """Agent 循环——反复调用 LLM 直到返回纯文本。"""
 import asyncio
 from koda.llm.types import Message, ToolResult
+from koda.prompts.composer import PromptComposer, SessionContext
+from koda.prompts.loader import load_default_prompts
 
 
 class AgentLoop:
@@ -8,13 +10,22 @@ class AgentLoop:
     MAX_RETRIES = 3
     BASE_DELAY = 1.0
 
-    def __init__(self, provider, tools, renderer):
+    def __init__(self, provider, tools, renderer, prompt_composer: PromptComposer | None = None):
         self.provider = provider
         self.tools = tools
         self.renderer = renderer
+        self.prompt_composer = prompt_composer or load_default_prompts()
         self.messages: list[Message] = []
 
-    async def run(self, user_input: str) -> str:
+    async def run(self, user_input: str, explicit_task: str | None = None) -> str:
+        system_msg = self.prompt_composer.compose(
+            SessionContext(
+                tools=self.tools.get_schemas() if self.tools else [],
+                user_input=user_input,
+                explicit_task=explicit_task,
+            )
+        )
+        self.messages = self._ensure_system_message(self.messages, system_msg)
         self.messages.append(Message(role="user", content=user_input))
         self._truncate_history()
         while True:
@@ -33,6 +44,13 @@ class AgentLoop:
 
             self.messages.append(Message(role="tool_result", tool_results=tool_results))
             self._truncate_history()
+
+    @staticmethod
+    def _ensure_system_message(messages: list[Message], system_msg: Message) -> list[Message]:
+        """确保消息列表第一个为 system message；若已有则替换内容。"""
+        if messages and messages[0].role == "system":
+            return [system_msg] + messages[1:]
+        return [system_msg] + messages
 
     async def _chat_with_retry(self, schemas: list[dict]) -> Message | None:
         """调用 _get_response()，失败时指数退避重试。"""
