@@ -2,6 +2,7 @@
 import asyncio
 import locale
 from koda.tools.base import Tool
+from koda.tools.permissions import is_dangerous, confirm_action
 
 EXECUTE_TIMEOUT = 60  # 秒
 
@@ -29,6 +30,9 @@ class ExecuteTool(Tool):
     }
 
     async def execute(self, cmd: str) -> str:
+        if is_dangerous(cmd):
+            if not await confirm_action(f"检测到危险命令: {cmd}"):
+                return "命令已被用户取消。"
         try:
             proc = await asyncio.create_subprocess_shell(
                 cmd,

@@ -1,6 +1,7 @@
 """CLI 入口点，argparse 实现。"""
 import argparse
 import asyncio
+import sys
 from koda.config import load_config
 from koda.llm.claude import ClaudeProvider
 from koda.llm.openai import OpenAIProvider
@@ -13,6 +14,8 @@ from koda.tools.execute import ExecuteTool
 from koda.tools.search import SearchTool
 from koda.tools.spawn_agent import SpawnAgentTool
 from koda.tui.renderer import RichRenderer
+
+VERSION = "0.1.0"
 
 
 def create_provider(config: dict):
@@ -42,6 +45,17 @@ def create_provider(config: dict):
         )
 
 
+def create_tools(provider) -> ToolRegistry:
+    """构造工具注册表。"""
+    tools = ToolRegistry()
+    tools.register(ReadFileTool())
+    tools.register(WriteFileTool())
+    tools.register(ExecuteTool())
+    tools.register(SearchTool())
+    tools.register(SpawnAgentTool(provider=provider, tools=tools))
+    return tools
+
+
 def _print_response(provider, response: str | None) -> None:
     """流式 provider 已实时输出 token，这里只换行；非流式 provider 打印完整响应。"""
     if hasattr(provider, "chat_stream"):
@@ -56,6 +70,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
     parser.add_argument("--provider", choices=["claude", "openai", "local"], help="选择 LLM provider")
     parser.add_argument("--model", help="模型名称覆盖")
+    parser.add_argument("--version", action="version", version=f"Koda2 v{VERSION}")
+    parser.add_argument(
+        "-p", "--prompt", default=None,
+        help="单次提示词（非交互模式）",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -66,31 +85,32 @@ def main() -> None:
 
     provider_name = config["provider"]
     if provider_name == "claude" and not config["anthropic_api_key"]:
-        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。")
-        return
+        print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。", file=sys.stderr)
+        sys.exit(1)
     if provider_name == "openai" and not config["openai_api_key"]:
-        print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。")
-        return
+        print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。", file=sys.stderr)
+        sys.exit(1)
 
     provider = create_provider(config)
     if provider is None:
-        return
+        sys.exit(1)
 
     renderer = RichRenderer()
-    tools = ToolRegistry()
-    tools.register(ReadFileTool())
-    tools.register(WriteFileTool())
-    tools.register(ExecuteTool())
-    tools.register(SearchTool())
-    tools.register(SpawnAgentTool(provider=provider, tools=tools))
+    tools = create_tools(provider)
 
     loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
 
-    print(f"Koda2 ({provider_name}) 就绪。输入 'quit' 退出。")
+    if args.prompt:
+        response = asyncio.run(loop.run(args.prompt))
+        renderer.print_markdown(response)
+        return
+
+    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出。")
     while True:
         try:
             user_input = input("\n> ")
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
+            print()
             break
         if user_input.strip() == "quit":
             break

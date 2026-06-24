@@ -54,3 +54,26 @@ async def test_agent_loop_无工具调用时直接返回文本():
     result = await loop.run("hi")
     assert result == "你好！"
     assert len(loop.messages) == 2  # user, assistant
+
+
+class NoopTools:
+    def get_schemas(self):
+        return []
+    def route(self, name):
+        raise KeyError(name)
+
+
+async def test_agent_loop_错误后重试最终成功():
+    class FailingThenWorkingProvider:
+        def __init__(self):
+            self.attempts = 0
+
+        async def chat(self, messages, tools):
+            self.attempts += 1
+            if self.attempts < 3:
+                raise ConnectionError("临时故障")
+            return Message(role="assistant", content="终于成功了")
+
+    loop = AgentLoop(FailingThenWorkingProvider(), NoopTools(), None)
+    result = await loop.run("test")
+    assert result == "终于成功了"

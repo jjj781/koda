@@ -46,6 +46,7 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
+    "mypy>=1.0.0",
 ]
 
 [project.scripts]
@@ -2751,58 +2752,54 @@ git commit -m "feat: 添加并行子 Agent 执行，子 Agent 静默运行避免
 **文件：**
 - 修改：`src/koda/agent/loop.py`
 
-- [ ] **步骤 1：给 AgentLoop 添加上下文窗口截断**
+- [ ] **步骤 1：给 AgentLoop 增量添加 `MAX_MESSAGES` 和 `_truncate_history()`**
+
+> **增量修改，不替换整个文件。** 在现有 `AgentLoop` 类中做三处修改：
+
+**修改 1：** 在类属性区添加 `MAX_MESSAGES`：
 
 ```python
-"""Agent 循环——反复调用 LLM 直到返回纯文本。"""
-from koda.llm.types import Message, ToolResult
-
-
 class AgentLoop:
     MAX_MESSAGES = 100
-
-    def __init__(self, provider, tools, renderer):
-        self.provider = provider
-        self.tools = tools
-        self.renderer = renderer
-        self.messages: list[Message] = []
-
-    async def run(self, user_input: str) -> str:
-        self.messages.append(Message(role="user", content=user_input))
-        self._truncate_history()
-
-        while True:
-            schemas = self.tools.get_schemas() if self.tools else []
-            response = await self.provider.chat(self.messages, schemas)
-            self.messages.append(response)
-
-            if not response.tool_calls:
-                return response.content or "（无响应）"
-
-            tool_results = []
-            for tc in response.tool_calls:
-                if self.renderer:
-                    self.renderer.render_tool_call(tc.name, tc.args)
-                try:
-                    tool = self.tools.route(tc.name)
-                    result_text = await tool.execute(**tc.args)
-                except Exception as e:
-                    result_text = f"错误: {e}"
-                if self.renderer:
-                    self.renderer.render_tool_result(result_text, is_error=result_text.startswith("错误"))
-                tool_results.append(ToolResult(tool_call_id=tc.id, content=result_text))
-
-            self.messages.append(Message(
-                role="tool_result",
-                tool_results=tool_results,
-            ))
-            self._truncate_history()
-
-    def _truncate_history(self) -> None:
-        """仅保留最近的消息，确保不超出上下文窗口。"""
-        if len(self.messages) > self.MAX_MESSAGES:
-            self.messages = self.messages[-self.MAX_MESSAGES:]
+    # __init__ 等保持不变...
 ```
+
+**修改 2：** 在 `run()` 方法的 `self.messages.append(Message(role="user", ...))` 后插入截断调用，以及在消息循环末尾（`self.messages.append(Message(role="tool_result", ...))` 后）插入截断调用。即两处各加一行 `self._truncate_history()`。
+
+**修改 3：** 在类末尾添加 `_truncate_history` 方法：
+
+```python
+    def _truncate_history(self) -> None:
+        """仅保留最近的消息，确保不超出上下文窗口。
+
+        保证不拆散 tool_use / tool_result 配对：
+        Anthropic API 要求 assistant 的 tool_use 块和紧随其后的
+        user(tool_result) 块必须成对出现，截断点必须跳过整组。
+        """
+        if len(self.messages) <= self.MAX_MESSAGES:
+            return
+        head = self.messages[:1] if self.messages[0].role == "system" else []
+        keep = self.MAX_MESSAGES - len(head)
+        tail = self.messages[-keep:]
+        # 向前扫描：若 tail 首条是 tool_result 而 head 末尾无对应 tool_use，
+        # 则继续向前扩展直到找到配对的 assistant(tool_use) 消息。
+        while tail and tail[0].role == "tool_result":
+            idx = len(self.messages) - keep - 1
+            if idx < len(head):
+                break
+            prev = self.messages[idx]
+            if prev.role == "assistant" and prev.tool_calls:
+                # 找到配对，把 prev 也纳入 tail
+                keep += 1
+                tail = self.messages[-keep:]
+            else:
+                break
+        self.messages = head + tail
+```
+
+> **关键：** `_get_response()` 和 `_execute_tool()` 保持不变。
+>
+> **已知局限：** 按消息条数截断而非 token 数。一条含大文件内容的 `tool_result` 可能占数万 token，100 条仍可能超限。对 v0.1.0 可接受，后续可引入 `tiktoken` 做精确 token 计数。
 
 - [ ] **步骤 2：编写截断测试**
 
@@ -2859,6 +2856,7 @@ git commit -m "feat: 添加上下文窗口截断（100 条消息上限）"
 
 ```python
 """危险操作的权限系统。"""
+import asyncio
 
 DANGEROUS_PATTERNS = [
     "rm -rf",
@@ -2880,50 +2878,37 @@ def is_dangerous(command: str) -> bool:
     return False
 
 
-def confirm_action(action_description: str) -> bool:
-    """执行前询问用户确认。"""
+async def confirm_action(action_description: str) -> bool:
+    """执行前询问用户确认（异步，不阻塞 event loop）。"""
     print(f"\n[警告] {action_description}")
-    response = input("确认执行？(y/N): ").strip().lower()
-    return response in ("y", "yes")
+    response = await asyncio.to_thread(
+        input, "确认执行？(y/N): "
+    )
+    return response.strip().lower() in ("y", "yes")
 ```
 
-- [ ] **步骤 2：修改 ExecuteTool 加入权限检查**
+- [ ] **步骤 2：修改 ExecuteTool 加入权限检查（增量修改）**
+
+> 在现有 `execute.py`（已含 `EXECUTE_TIMEOUT` + `asyncio.wait_for` + `_safe_decode`）中做两处增量修改：
+
+**修改 1：** 在现有 import 块追加权限导入：
 
 ```python
-"""Shell 命令执行工具。"""
-import asyncio
-from koda.tools.base import Tool
 from koda.tools.permissions import is_dangerous, confirm_action
+```
 
+**修改 2：** 在 `async def execute(self, cmd: str)` 方法体最开头（`try:` 之前）插入权限检查：
 
-class ExecuteTool(Tool):
-    name = "execute"
-    description = "执行 shell 命令并返回输出。"
-    parameters = {
-        "type": "object",
-        "properties": {
-            "cmd": {"type": "string", "description": "要执行的 shell 命令"}
-        },
-        "required": ["cmd"],
-    }
-
+```python
     async def execute(self, cmd: str) -> str:
         if is_dangerous(cmd):
-            if not confirm_action(f"检测到危险命令: {cmd}"):
+            if not await confirm_action(f"检测到危险命令: {cmd}"):
                 return "命令已被用户取消。"
         try:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                return f"错误（退出码 {proc.returncode}）: {stderr.decode().strip()}"
-            return stdout.decode().strip() or "OK"
-        except Exception as e:
-            return f"执行命令出错: {e}"
+            # ... 现有代码不变 ...
 ```
+
+> **关键：** 保留现有的 `EXECUTE_TIMEOUT`、`asyncio.wait_for`、`_safe_decode` 等所有逻辑不变。
 
 - [ ] **步骤 3：编写测试**
 
@@ -2962,52 +2947,27 @@ git commit -m "feat: 添加危险命令检测和用户确认机制"
 **文件：**
 - 修改：`src/koda/agent/loop.py`
 
-- [ ] **步骤 1：给 AgentLoop 添加重试逻辑**
+- [ ] **步骤 1：给 AgentLoop 增量添加 `_chat_with_retry()`**
+
+> **增量修改，不替换整个文件。** 在现有 AgentLoop 中做两处修改：
+
+**修改 1：** 在类属性区添加重试相关常量：
 
 ```python
-"""Agent 循环，含重试和错误边界。"""
-import asyncio
-from koda.llm.types import Message, ToolResult
-
-
 class AgentLoop:
     MAX_MESSAGES = 100
     MAX_RETRIES = 3
     BASE_DELAY = 1.0
+```
 
-    def __init__(self, provider, tools, renderer):
-        self.provider = provider
-        self.tools = tools
-        self.renderer = renderer
-        self.messages: list[Message] = []
+**修改 2：** 添加 `_chat_with_retry()` 方法，包裹 `_get_response()`（保留 Slice 3 的流式输出逻辑）：
 
-    async def run(self, user_input: str) -> str:
-        self.messages.append(Message(role="user", content=user_input))
-        self._truncate_history()
-
-        while True:
-            schemas = self.tools.get_schemas() if self.tools else []
-
-            response = await self._chat_with_retry(schemas)
-            if response is None:
-                return "错误：多次重试后仍无法从 LLM 获取响应。"
-
-            self.messages.append(response)
-
-            if not response.tool_calls:
-                return response.content or "（无响应）"
-
-            tool_results = []
-            for tc in response.tool_calls:
-                tool_results.append(await self._execute_tool(tc))
-
-            self.messages.append(Message(role="tool_result", tool_results=tool_results))
-            self._truncate_history()
-
+```python
     async def _chat_with_retry(self, schemas: list[dict]) -> Message | None:
+        """调用 _get_response()，失败时指数退避重试。"""
         for attempt in range(self.MAX_RETRIES):
             try:
-                return await self.provider.chat(self.messages, schemas)
+                return await self._get_response(schemas)
             except Exception as e:
                 if attempt < self.MAX_RETRIES - 1:
                     delay = self.BASE_DELAY * (2 ** attempt)
@@ -3018,25 +2978,22 @@ class AgentLoop:
                     if self.renderer:
                         self.renderer.render_status(f"LLM 错误，已重试 {self.MAX_RETRIES} 次: {e}")
         return None
-
-    async def _execute_tool(self, tc) -> ToolResult:
-        if self.renderer:
-            self.renderer.render_tool_call(tc.name, tc.args)
-        try:
-            tool = self.tools.route(tc.name)
-            result_text = await tool.execute(**tc.args)
-            is_error = result_text.startswith("错误") or result_text.startswith("Error")
-        except Exception as e:
-            result_text = f"错误: {e}"
-            is_error = True
-        if self.renderer:
-            self.renderer.render_tool_result(result_text, is_error=is_error)
-        return ToolResult(tool_call_id=tc.id, content=result_text, is_error=is_error)
-
-    def _truncate_history(self) -> None:
-        if len(self.messages) > self.MAX_MESSAGES:
-            self.messages = self.messages[-self.MAX_MESSAGES:]
 ```
+
+> 还需在文件顶部添加 `import asyncio`（如尚未导入）。
+
+**修改 3：** 在 `run()` 方法中，将 `response = await self._get_response(schemas)` 替换为 `response = await self._chat_with_retry(schemas)`，并检查 `None` 返回值：
+
+```python
+            response = await self._chat_with_retry(schemas)
+            if response is None:
+                return "错误：LLM 多次调用失败，请检查网络连接或 API key。"
+            self.messages.append(response)
+```
+
+> **关键保持：**
+> - `_get_response()` 不变——它检测 `hasattr(provider, 'chat_stream')`，有则 `stream_live()` + 回调，无则 `chat()`
+> - `_execute_tool()` 不变——保留 Slice 3 的错误边界和 `is_error` 检测逻辑
 
 - [ ] **步骤 2：编写重试测试**
 
@@ -3084,56 +3041,27 @@ git commit -m "feat: 添加指数退避重试和错误边界处理"
 **文件：**
 - 修改：`src/koda/cli.py`
 
-- [ ] **步骤 1：完善 CLI 完整帮助文本**
+- [ ] **步骤 1：完善 CLI——增量修改 `src/koda/cli.py`**
+
+> **增量修改，不替换整个文件。** 对现有 `cli.py` 做以下修改：
+
+**修改 1：** 在现有 import 区追加 `import sys`：
 
 ```python
-"""CLI 入口点，argparse 实现。"""
-import argparse
-import asyncio
 import sys
-from koda.config import load_config
-from koda.llm.claude import ClaudeProvider
-from koda.llm.openai import OpenAIProvider
-from koda.llm.react import ReActProvider
-from koda.agent.loop import AgentLoop
-from koda.tools.base import ToolRegistry
-from koda.tools.read_file import ReadFileTool
-from koda.tools.write_file import WriteFileTool
-from koda.tools.execute import ExecuteTool
-from koda.tools.search import SearchTool
-from koda.tools.spawn_agent import SpawnAgentTool
-from koda.tui.renderer import RichRenderer
+```
 
+**修改 2：** 在 `create_provider()` 函数之前添加版本常量：
 
+```python
 VERSION = "0.1.0"
+```
 
+**修改 3：** 在 `create_tools(provider, renderer)` 辅助函数中提取工具注册（原 `main()` 内联代码）：
 
-def create_provider(config: dict):
-    provider_name = config["provider"]
-    if provider_name == "openai":
-        return OpenAIProvider(
-            api_key=config["openai_api_key"],
-            base_url=config["openai_base_url"],
-            model=config["model"] or "gpt-4o",
-        )
-    elif provider_name == "local":
-        from koda.llm.openai import OpenAIProvider
-        inner = OpenAIProvider(
-            api_key=config["openai_api_key"] or "not-needed",
-            base_url=config["openai_base_url"],
-            model=config["model"] or "llama-3",
-        )
-        return ReActProvider(inner)
-    else:
-        return ClaudeProvider(
-            api_key=config["anthropic_api_key"],
-            base_url=config.get("anthropic_base_url", ""),
-            model=config.get("model", "claude-3-5-sonnet-20241022"),
-        )
-
-
+```python
 def create_tools(provider, renderer) -> ToolRegistry:
-    """构造工具注册表。SpawnAgentTool 自切片 5 起已注册，此处抽出为函数以便复用。"""
+    """构造工具注册表。"""
     tools = ToolRegistry()
     tools.register(ReadFileTool())
     tools.register(WriteFileTool())
@@ -3141,76 +3069,60 @@ def create_tools(provider, renderer) -> ToolRegistry:
     tools.register(SearchTool())
     tools.register(SpawnAgentTool(provider=provider, tools=tools, renderer=renderer))
     return tools
+```
 
+**修改 4：** 在 `ArgumentParser` 构造中追加 `--version` 和 `--prompt`/`-p` 参数：
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="koda",
-        description="Koda2 — CLI AI Coding Agent。终端里的 AI 编程助手。",
-        epilog="通过 .env 文件或环境变量设置 API Key。详见文档。",
-    )
+```python
     parser.add_argument("--version", action="version", version=f"Koda2 v{VERSION}")
-    parser.add_argument(
-        "--provider", choices=["claude", "openai", "local"],
-        default=None,
-        help="LLM provider（默认：从 KODA_PROVIDER 环境变量读取，或 'claude'）",
-    )
-    parser.add_argument("--model", default=None, help="模型名称覆盖")
     parser.add_argument(
         "-p", "--prompt", default=None,
         help="单次提示词（非交互模式）",
     )
-    args = parser.parse_args()
+```
 
-    config = load_config()
-    if args.provider:
-        config["provider"] = args.provider
-    if args.model:
-        config["model"] = args.model
+**修改 5：** 将 `main()` 中的 API key 错误处理从 `return` 改为 `sys.exit(1)`：
 
-    provider_name = config["provider"]
+```python
     if provider_name == "claude" and not config["anthropic_api_key"]:
         print("错误：请在 .env 或环境变量中设置 ANTHROPIC_API_KEY。", file=sys.stderr)
         sys.exit(1)
     if provider_name == "openai" and not config["openai_api_key"]:
         print("错误：请在 .env 或环境变量中设置 OPENAI_API_KEY。", file=sys.stderr)
         sys.exit(1)
+```
 
-    provider = create_provider(config)
-    renderer = RichRenderer()
+**修改 6：** 将 `main()` 中的内联工具注册替换为调用 `create_tools(provider)`：
+
+```python
+    # 替换原来的 tools = ToolRegistry(); tools.register(...) 块
     tools = create_tools(provider, renderer)
-    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer)
+```
 
+**修改 7：** 在 REPL 之前插入 `-p` 单次模式：
+
+```python
     if args.prompt:
         response = asyncio.run(loop.run(args.prompt))
         renderer.print_markdown(response)
         return
+```
 
-    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
-    while True:
-        try:
-            user_input = input("\n> ")
+**修改 8：** 在 REPL 的 `except EOFError` 中加入 `KeyboardInterrupt`，并在 `user_input` 外层包裹 `try/except`：
+
+```python
         except (EOFError, KeyboardInterrupt):
             print()
             break
-        if user_input.strip() == "quit":
-            break
-        if not user_input.strip():
-            continue
-        try:
-            response = asyncio.run(loop.run(user_input))
-            # 流式输出已实时打印 token，非流式路径由下方输出
-            if response:
-                print(f"\n{response}")
-            else:
-                print()
-        except Exception as e:
-            print(f"\n[错误] {e}", file=sys.stderr)
-
-
-if __name__ == "__main__":
-    main()
 ```
+
+**修改 9：** 更新 REPL 欢迎信息显示版本号：
+
+```python
+    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出。")
+```
+
+> **关键：** 保留现有 `create_provider()`（已含正确的 `local` 分支逻辑）、`_print_response()`、`SpawnAgentTool(provider=provider, tools=tools)` 不变。
 
 - [ ] **步骤 2：验证 CLI**
 
@@ -3331,12 +3243,14 @@ git commit -m "test: 添加端到端集成测试，使用脚本化 Provider"
 - [ ] **步骤 1：运行完整测试套件**
 
 执行：`pytest tests/ -v`
-预期：全部测试通过（共 65+ 个测试）
+预期：全部测试通过（共 60 个测试）
 
 - [ ] **步骤 2：运行类型检查**
 
 执行：`pip install mypy && mypy src/koda/ --ignore-missing-imports`
 预期：无类型错误
+
+> **注意：** 如 `pyproject.toml` 的 dev 依赖中尚未包含 `mypy`，先执行 `pip install mypy` 安装。
 
 - [ ] **步骤 3：手动冒烟测试**
 
@@ -3347,7 +3261,7 @@ git commit -m "test: 添加端到端集成测试，使用脚本化 Provider"
 - [ ] **步骤 4：最终提交**
 
 ```bash
-git add -A
+git add src/ tests/ pyproject.toml
 git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
 ```
 
@@ -3367,15 +3281,15 @@ git commit -m "chore: 完成 Koda2 v0.1.0——所有 6 个切片全部完成"
 | tools/write_file | `tests/test_tools_write_file.py` | 2 |
 | tools/execute | `tests/test_tools_execute.py` | 3 |
 | tools/search | `tests/test_tools_search.py` | 3 |
-| agent/loop | `tests/test_agent_loop.py` | 4 |
+| agent/loop | `tests/test_agent_loop.py` | 5 |
 | agent/sub_agent | `tests/test_sub_agent.py` | 3 |
 | tools/spawn_agent | `tests/test_spawn_agent.py` | 4 |
-| tui/renderer | `tests/test_tui_renderer.py` | 19 |
+| tui/renderer | `tests/test_tui_renderer.py` | 9 |
 | streaming | `tests/test_streaming.py` | 4 |
 | permissions | `tests/test_permissions.py` | 2 |
 | session history | `tests/test_session_history.py` | 1 |
 | integration | `tests/test_integration.py` | 2 |
-| **合计** | | **69** |
+| **合计** | | **60** |
 
 ---
 
