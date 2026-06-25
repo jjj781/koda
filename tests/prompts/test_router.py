@@ -28,7 +28,25 @@ def router():
         content="debug",
         match_rules=(MatchRule(type="keyword", patterns=("bug", "修复")),),
     ))
+    registry.register(TaskPrompt(
+        name="plan",
+        content="plan",
+        match_rules=(
+            MatchRule(type="keyword", patterns=("计划", "plan", "方案")),
+            MatchRule(type="command", value="/plan"),
+        ),
+    ))
     return PromptRouter(registry, default_task="implement")
+
+
+def test_router_plan_关键词命中(router):
+    task = router.route("帮我做个计划")
+    assert task.name == "plan"
+
+
+def test_router_plan_命令命中(router):
+    task = router.route("/plan 怎么实现这个功能")
+    assert task.name == "plan"
 
 
 def test_router_显式任务优先(router):

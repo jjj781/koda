@@ -78,3 +78,31 @@ DEBUG_PROMPT = TaskPrompt(
     ),
     tags=("task",),
 )
+
+
+PLAN_PROMPT = TaskPrompt(
+    name="plan",
+    content="""\
+当前任务：先制定实现计划，不立即写代码。
+
+## 要求
+
+1. 分析用户需求，明确目标范围；
+2. 将任务拆解为可执行的步骤；
+3. 识别依赖、风险和需要确认的问题；
+4. 输出一份清晰、可执行的计划；
+5. 如果计划涉及代码修改，说明每一步要改哪些文件。
+
+## 注意
+
+- 此阶段只输出计划，不实际修改文件；
+- 如果需求不明确，先列出假设和需要用户确认的问题；
+- 计划完成后询问用户是否按此执行。
+""",
+    priority=55,
+    match_rules=(
+        MatchRule(type="keyword", patterns=("计划", "plan", "方案", "怎么实现", "步骤", "规划")),
+        MatchRule(type="command", value="/plan"),
+    ),
+    tags=("task",),
+)

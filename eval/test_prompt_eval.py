@@ -51,6 +51,14 @@ async def test_debug_任务提示注入(tools, scripted_provider):
     assert "定位并修复" in content
 
 
+async def test_plan_任务提示注入(tools, scripted_provider):
+    provider = scripted_provider([Message(role="assistant", content="好的，我先做计划。")])
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
+    await loop.run("帮我做个实现计划")
+    content = _system_msg(loop)
+    assert "制定实现计划" in content
+
+
 async def test_显式任务覆盖关键词(tools, scripted_provider):
     provider = scripted_provider([Message(role="assistant", content="好的。")])
     loop = AgentLoop(provider=provider, tools=tools, renderer=None)
