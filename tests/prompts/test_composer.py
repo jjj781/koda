@@ -45,13 +45,6 @@ def test_composer_按关键词选任务(composer):
     assert "TASK1" not in msg.content
 
 
-def test_composer_显式任务覆盖关键词(composer):
-    ctx = SessionContext(tools=[], user_input="t2", explicit_task="task1")
-    msg = composer.compose(ctx)
-    assert "TASK1" in msg.content
-    assert "TASK2" not in msg.content
-
-
 def test_composer_工具提示只选可用工具(composer):
     ctx = SessionContext(tools=[{"name": "a"}], user_input="t1")
     msg = composer.compose(ctx)

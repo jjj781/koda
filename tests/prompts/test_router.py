@@ -44,11 +44,6 @@ def test_router_plan_命令命中(router):
     assert task.name == "plan"
 
 
-def test_router_显式任务优先(router):
-    task = router.route("随便说什么", explicit_task="review")
-    assert task.name == "review"
-
-
 def test_router_命令命中(router):
     task = router.route("/review 检查这段代码")
     assert task.name == "review"
@@ -67,9 +62,4 @@ def test_router_多命中按优先级排序(router):
 
 def test_router_无命中fallback(router):
     task = router.route("今天天气怎么样")
-    assert task.name == "implement"
-
-
-def test_router_未知显式任务fallback(router):
-    task = router.route("内容", explicit_task="missing")
     assert task.name == "implement"

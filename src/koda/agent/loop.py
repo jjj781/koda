@@ -19,10 +19,8 @@ class AgentLoop:
         self.prompt_composer = prompt_composer or load_default_prompts()
         self.permission_engine = permission_engine
         self.messages: list[Message] = []
-        self._original_task: str | None = None
 
-    async def run(self, user_input: str, explicit_task: str | None = None) -> str:
-        self._original_task = explicit_task
+    async def run(self, user_input: str) -> str:
         system_msg = self._compose_system_msg(user_input)
         self.messages = self._ensure_system_message(self.messages, system_msg)
         self.messages.append(Message(role="user", content=user_input))
@@ -68,14 +66,12 @@ class AgentLoop:
             self._truncate_history()
 
     def _compose_system_msg(self, user_input: str) -> Message:
-        effective_task = self._original_task
-        if self._in_plan_mode_awaiting_plan():
-            effective_task = "plan"
+        # Plan mode 等待 Plan 时，用能命中 plan task prompt 的输入进行路由
+        routing_input = "/plan" if self._in_plan_mode_awaiting_plan() else user_input
         return self.prompt_composer.compose(
             SessionContext(
                 tools=self.tools.get_schemas() if self.tools else [],
-                user_input=user_input,
-                explicit_task=effective_task,
+                user_input=routing_input,
             )
         )
 

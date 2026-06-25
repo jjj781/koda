@@ -10,13 +10,8 @@ class PromptRouter:
         self._registry = registry
         self._default_task = default_task
 
-    def route(self, user_input: str, explicit_task: str | None = None) -> TaskPrompt:
+    def route(self, user_input: str) -> TaskPrompt:
         """选择匹配的 TaskPrompt；无命中时返回默认任务。"""
-        if explicit_task:
-            task = self._registry.get_task(explicit_task)
-            if task:
-                return task
-
         tasks = self._registry.list_tasks()
         candidates: list[tuple[TaskPrompt, int]] = []
         for task in tasks:

@@ -9,6 +9,7 @@ from koda.llm.claude import ClaudeProvider
 from koda.llm.openai import OpenAIProvider
 from koda.llm.react import ReActProvider
 from koda.agent.loop import AgentLoop
+from koda.mcp import load_mcp_config, MCPRegistry
 from koda.permissions import (
     PermissionMode,
     build_engine,
@@ -56,7 +57,11 @@ def create_provider(config: dict):
         )
 
 
-def create_permission_engine(config: dict, interactive: bool) -> tuple:
+def create_permission_engine(
+    config: dict, interactive: bool,
+    auto_approve_tools: set[str] | None = None,
+    readonly_tool_judge=None,
+) -> tuple:
     """根据配置构造 PermissionEngine，返回 (engine, error_message)。"""
     policy_path = Path(config["policy_file"])
     policy = merge_policy(load_policy(policy_path))
@@ -87,18 +92,25 @@ def create_permission_engine(config: dict, interactive: bool) -> tuple:
         policy.blacklist_commands,
         policy.blacklist_paths,
         interactive=interactive,
+        blacklist_tools=policy.blacklist_tools,
+        auto_approve_tools=auto_approve_tools,
+        readonly_tool_judge=readonly_tool_judge,
     )
     return engine, ""
 
 
-def create_tools(provider, permission_engine=None) -> ToolRegistry:
+def create_tools(provider, permission_engine=None, readonly_judge=None) -> ToolRegistry:
     """构造工具注册表。"""
     tools = ToolRegistry()
     tools.register(ReadFileTool())
     tools.register(WriteFileTool())
     tools.register(ExecuteTool())
     tools.register(SearchTool())
-    tools.register(SpawnAgentTool(provider=provider, tools=tools, permission_engine=permission_engine))
+    tools.register(SpawnAgentTool(
+        provider=provider, tools=tools,
+        permission_engine=permission_engine,
+        readonly_judge=readonly_judge,
+    ))
     return tools
 
 
@@ -112,26 +124,8 @@ def _print_response(provider, response: str | None) -> None:
         print()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
-    parser.add_argument("--provider", choices=["claude", "openai", "local"], help="选择 LLM provider")
-    parser.add_argument("--model", help="模型名称覆盖")
-    parser.add_argument("--version", action="version", version=f"Koda2 v{VERSION}")
-    parser.add_argument(
-        "-p", "--prompt", default=None,
-        help="单次提示词（非交互模式）",
-    )
-    parser.add_argument(
-        "--task", default=None,
-        help="显式选择任务提示词（如 implement/plan）",
-    )
-    parser.add_argument(
-        "--permission-mode",
-        choices=["ask", "accept-edits", "plan", "bypass"],
-        help="权限模式（默认 accept-edits）",
-    )
-    args = parser.parse_args()
-
+async def _async_main(args) -> None:
+    """异步主流程：MCP 发现与主循环共享同一 event loop。"""
     config = load_config()
     if args.provider:
         config["provider"] = args.provider
@@ -152,14 +146,50 @@ def main() -> None:
     if provider is None:
         sys.exit(1)
 
+    renderer = RichRenderer()
     interactive = sys.stdin.isatty()
-    permission_engine, err = create_permission_engine(config, interactive)
+
+    # --- MCP bootstrap ---
+    mcp_cfg = load_mcp_config(Path.cwd(), Path.home())
+    mcp_registry = MCPRegistry(mcp_cfg)
+    tools = create_tools(provider)
+
+    if mcp_registry._sessions:
+        # 异步发现 MCP 工具/资源/提示词
+        mcp_tools, mcp_errors = await mcp_registry.discover_and_build(tools)
+        for err_server, err in mcp_errors.items():
+            renderer.render_status(f"MCP server '{err_server}' 连接失败: {err}（已跳过）")
+        if mcp_tools:
+            renderer.render_status(f"MCP: 已加载 {len(mcp_tools)} 个工具")
+
+        await mcp_registry.discover_resources()
+        await mcp_registry.discover_prompts()
+
+        # 注册内置 MCP 工具（资源读取、提示词使用）
+        from koda.mcp.tools import ReadResourceTool, UseMcpPromptTool
+        tools.register(ReadResourceTool(mcp_registry))
+        tools.register(UseMcpPromptTool(mcp_registry))
+    else:
+        mcp_tools = []
+
+    # --- 权限引擎（MCP 发现完成后，注入 auto_approve/readonly_judge） ---
+    auto_approve = mcp_registry.auto_approve_tools() if mcp_tools else None
+    readonly_judge = mcp_registry.readonly_judge() if mcp_tools else None
+
+    permission_engine, err = create_permission_engine(
+        config, interactive,
+        auto_approve_tools=auto_approve,
+        readonly_tool_judge=readonly_judge,
+    )
     if permission_engine is None:
         print(f"错误：{err}", file=sys.stderr)
         sys.exit(1)
 
-    renderer = RichRenderer()
-    tools = create_tools(provider, permission_engine=permission_engine)
+    # 更新 SpawnAgentTool 的 readonly_judge
+    spawn_tool = tools._tools.get("spawn_agent")
+    if spawn_tool is not None:
+        spawn_tool._readonly_judge = readonly_judge
+
     prompt_composer = load_default_prompts()
 
     loop = AgentLoop(
@@ -170,51 +200,103 @@ def main() -> None:
         permission_engine=permission_engine,
     )
 
-    explicit_task = args.task
+    try:
+        if args.prompt:
+            response = await loop.run(args.prompt)
+            renderer.print_markdown(response)
+            return
 
-    if args.prompt:
-        response = asyncio.run(loop.run(args.prompt, explicit_task=explicit_task))
-        renderer.print_markdown(response)
-        return
-
-    print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
-    while True:
-        try:
-            user_input = input("\n> ")
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        stripped = user_input.strip()
-        if stripped == "quit":
-            break
-        if not stripped:
-            continue
-        if stripped.startswith("/mode "):
-            token = stripped.split(None, 1)[1]
-            if token in {m.value for m in PermissionMode}:
-                if not interactive and token in ("ask", "plan"):
-                    print("错误：非交互环境下不能切换到 ask/plan 模式。")
+        print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
+        while True:
+            try:
+                user_input = input("\n> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            stripped = user_input.strip()
+            if stripped == "quit":
+                break
+            if not stripped:
+                continue
+            if stripped.startswith("/mode "):
+                token = stripped.split(None, 1)[1]
+                if token in {m.value for m in PermissionMode}:
+                    if not interactive and token in ("ask", "plan"):
+                        print("错误：非交互环境下不能切换到 ask/plan 模式。")
+                        continue
+                    permission_engine.switch_mode(PermissionMode(token))
+                    print(f"已切换权限模式: {token}")
+                else:
+                    print(f"错误：未知权限模式 '{token}'。可用模式: {', '.join(m.value for m in PermissionMode)}")
+                continue
+            if stripped == "/help":
+                print("可用命令：")
+                print("  quit              退出")
+                print("  /mode <mode>      切换权限模式")
+                print("  /mcp              列出 MCP Prompt templates")
+                print("  /mcp <server>.<prompt> arg1=v1 ...  调用 MCP Prompt template")
+                print("  /help             显示此帮助")
+                print("可用权限模式：")
+                for m in PermissionMode:
+                    print(f"  {m.value}")
+                continue
+            if stripped.startswith("/mcp"):
+                parts = stripped.split(None, 1)
+                if len(parts) == 1 or not parts[1]:
+                    # 列出所有 prompt templates
+                    all_prompts = mcp_registry.list_all_prompts()
+                    if not all_prompts:
+                        print("暂无可用的 MCP Prompt templates。")
+                    else:
+                        print("可用 MCP Prompt templates：")
+                        for srv, name, desc in all_prompts:
+                            desc_str = f" — {desc}" if desc else ""
+                            print(f"  {srv}.{name}{desc_str}")
                     continue
-                permission_engine.switch_mode(PermissionMode(token))
-                print(f"已切换权限模式: {token}")
-            else:
-                explicit_task = token
-                print(f"已切换任务模式: {explicit_task}")
-            continue
-        if stripped == "/help":
-            print("可用命令：")
-            print("  quit              退出")
-            print("  /mode <mode>      切换任务/权限模式")
-            print("  /help             显示此帮助")
-            print("可用权限模式：")
-            for m in PermissionMode:
-                print(f"  {m.value}")
-            print("可用任务模式：")
-            for name in prompt_composer.list_tasks():
-                print(f"  {name}")
-            continue
-        response = asyncio.run(loop.run(user_input, explicit_task=explicit_task))
-        _print_response(provider, response)
+                # 解析 /mcp <server>.<prompt> arg1=v1 arg2=v2
+                prompt_part = parts[1]
+                prompt_tokens = prompt_part.split()
+                server_prompt = prompt_tokens[0]
+                if "." not in server_prompt:
+                    print("错误：格式为 /mcp <server>.<prompt> arg1=v1 ...")
+                    continue
+                server_name, prompt_name = server_prompt.split(".", 1)
+                prompt_args = {}
+                for tok in prompt_tokens[1:]:
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        prompt_args[k] = v
+                try:
+                    messages = await mcp_registry.get_prompt(server_name, prompt_name, prompt_args)
+                    # 拍平成文本作为 user_input 传给 loop.run()
+                    flat_text = "\n\n".join(f"[{m['role']}] {m['content']}" for m in messages)
+                    response = await loop.run(flat_text)
+                    _print_response(provider, response)
+                except MCPConnectionError as e:
+                    print(f"错误: {e}")
+                continue
+            response = await loop.run(user_input)
+            _print_response(provider, response)
+    finally:
+        await mcp_registry.close_all()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="koda", description="Koda2 AI Coding Agent")
+    parser.add_argument("--provider", choices=["claude", "openai", "local"], help="选择 LLM provider")
+    parser.add_argument("--model", help="模型名称覆盖")
+    parser.add_argument("--version", action="version", version=f"Koda2 v{VERSION}")
+    parser.add_argument(
+        "-p", "--prompt", default=None,
+        help="单次提示词（非交互模式）",
+    )
+    parser.add_argument(
+        "--permission-mode",
+        choices=["ask", "accept-edits", "plan", "bypass"],
+        help="权限模式（默认 accept-edits）",
+    )
+    args = parser.parse_args()
+    asyncio.run(_async_main(args))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ class SessionContext:
 
     tools: list[dict]
     user_input: str
-    explicit_task: str | None = None
 
 
 class PromptComposer:
@@ -28,7 +27,7 @@ class PromptComposer:
 
     def compose(self, context: SessionContext) -> Message:
         """组合并返回 system message。"""
-        task = self._router.route(context.user_input, context.explicit_task)
+        task = self._router.route(context.user_input)
         system = self._registry.get_system()
 
         available_tools = [t["name"] for t in context.tools if "name" in t]

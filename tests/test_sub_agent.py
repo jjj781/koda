@@ -102,3 +102,67 @@ def test_make_sub_tools_白名单进一步收窄():
     sub = _make_sub_tools(parent, allowed=["echo"], permission_mode=PermissionMode.ASK)
     names = [s["name"] for s in sub.get_schemas()]
     assert names == ["echo"]
+
+
+# --- Slice 0: MCP 只读判定测试 ---
+
+
+class WriteTool:
+    name = "write_file"
+    description = "x"
+    parameters = {"type": "object", "properties": {}}
+    async def execute(self, **kw): return ""
+
+
+class SearchTool:
+    name = "search"
+    description = "x"
+    parameters = {"type": "object", "properties": {}}
+    async def execute(self, **kw): return ""
+
+
+class McpReadTool:
+    name = "mcp__fs__read"
+    description = "x"
+    parameters = {"type": "object", "properties": {}}
+    async def execute(self, **kw): return ""
+
+
+class McpWriteTool:
+    name = "mcp__db__write"
+    description = "x"
+    parameters = {"type": "object", "properties": {}}
+    async def execute(self, **kw): return ""
+
+
+def test_make_sub_tools_accept_edits_keeps_write_file():
+    """accept-edits + readonly_judge=None：write_file 仍可进子 Agent（与现状一致）。"""
+    parent = ToolRegistry()
+    parent.register(WriteTool())
+    parent.register(SearchTool())
+    parent.register(McpWriteTool())  # 无 readonly_judge 时不算只读
+    parent.register(McpReadTool())   # 无 readonly_judge 时不算只读
+
+    sub = _make_sub_tools(parent, allowed=None, permission_mode=PermissionMode.ACCEPT_EDITS)
+    names = [s["name"] for s in sub.get_schemas()]
+    assert "write_file" in names
+    assert "search" in names
+    assert "mcp__db__write" not in names   # 不在只读名单中
+    assert "mcp__fs__read" not in names    # 不在只读名单中
+
+
+def test_make_sub_tools_accept_edits_with_readonly_judge():
+    """readonly_judge 判定 readonly MCP 工具为只读，可进子 Agent。"""
+    def judge(name: str) -> bool:
+        return name.startswith("mcp__fs__")  # fs server 标了 readonly
+
+    parent = ToolRegistry()
+    parent.register(WriteTool())
+    parent.register(McpReadTool())   # mcp__fs__read → judge 判为只读
+    parent.register(McpWriteTool())  # mcp__db__write → judge 不判只读
+
+    sub = _make_sub_tools(parent, allowed=None, permission_mode=PermissionMode.ACCEPT_EDITS, readonly_judge=judge)
+    names = [s["name"] for s in sub.get_schemas()]
+    assert "write_file" in names
+    assert "mcp__fs__read" in names    # 被 judge 判为只读，可进
+    assert "mcp__db__write" not in names  # 未被 judge，不进

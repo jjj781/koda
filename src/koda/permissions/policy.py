@@ -34,6 +34,7 @@ class Policy:
     sandbox_root: str | None = None
     blacklist_commands: list[str] = field(default_factory=list)
     blacklist_paths: list[str] = field(default_factory=list)
+    blacklist_tools: list[str] = field(default_factory=list)
 
 
 def load_policy(path: Path) -> Policy:
@@ -50,6 +51,7 @@ def load_policy(path: Path) -> Policy:
         sandbox_root=data.get("sandbox", {}).get("root"),
         blacklist_commands=blacklist.get("commands", []),
         blacklist_paths=blacklist.get("paths", []),
+        blacklist_tools=blacklist.get("tools", []),
     )
 
 
@@ -60,4 +62,5 @@ def merge_policy(policy: Policy) -> Policy:
         sandbox_root=policy.sandbox_root,
         blacklist_commands=BUILTIN_BLACKLIST_COMMANDS + policy.blacklist_commands,
         blacklist_paths=BUILTIN_BLACKLIST_PATHS + policy.blacklist_paths,
+        blacklist_tools=policy.blacklist_tools,
     )

@@ -29,6 +29,11 @@ class Decision(Enum):
 class Blacklist:
     commands: list[re.Pattern]
     paths: list[re.Pattern]
+    tools: list[re.Pattern] = None
+
+    def __post_init__(self):
+        if self.tools is None:
+            self.tools = []
 
 
 class AuditLogger:
@@ -73,6 +78,8 @@ class PermissionEngine:
         audit_logger: AuditLogger,
         interactive: bool = True,
         confirm_callback: ConfirmCallback | None = None,
+        auto_approve_tools: set[str] | None = None,
+        readonly_tool_judge: Callable[[str], bool] | None = None,
     ):
         self.mode = mode
         self.sandbox_root = sandbox_root.resolve()
@@ -82,6 +89,8 @@ class PermissionEngine:
         self._confirm_callback = confirm_callback or _default_confirm
         self._session_memory: dict[tuple[str, str], bool] = {}
         self._plan: list[tuple[str, str]] | None = None
+        self._auto_approve = auto_approve_tools or set()
+        self._readonly_judge = readonly_tool_judge
 
     # ------------------------------------------------------------------
     # Public API
@@ -104,6 +113,8 @@ class PermissionEngine:
             audit_logger=self.audit,
             interactive=self.interactive,
             confirm_callback=self._confirm_callback,
+            auto_approve_tools=self._auto_approve,
+            readonly_tool_judge=self._readonly_judge,
         )
 
     def switch_mode(self, mode: PermissionMode) -> None:
@@ -118,13 +129,14 @@ class PermissionEngine:
         """返回 (是否允许, 原因/提示)。"""
         if self.mode == PermissionMode.BYPASS:
             reason = self._matches_blacklist(tool_name, self._target(tool_name, args))
-            if reason:
+            tool_reason = self._matches_tool_blacklist(tool_name)
+            if reason or tool_reason:
                 self.audit.log({
                     "ts": _now(),
                     "event": "bypass_blacklist",
                     "tool": tool_name,
                     "args": args,
-                    "reason": reason,
+                    "reason": reason or tool_reason,
                 })
             return True, ""
 
@@ -145,6 +157,17 @@ class PermissionEngine:
             return False, reason
 
         # Decision.CONFIRM
+        if tool_name in self._auto_approve:
+            self.audit.log({
+                "ts": _now(),
+                "event": "auto_approve_skip",
+                "tool": tool_name,
+                "args": args,
+                "reason": reason,
+                "mode": self.mode.value,
+            })
+            return True, ""
+
         if not self.interactive:
             msg = "当前为非交互环境，无法确认此操作。"
             self.audit.log({
@@ -185,9 +208,14 @@ class PermissionEngine:
         # 黑名单是底线：写入/执行命中路径黑名单直接拒绝；读取命中路径黑名单需确认。
         blacklist_reason = self._matches_blacklist(tool_name, target)
         if blacklist_reason:
-            if tool_name in ("read_file", "search"):
+            if tool_name in ("read_file", "search", "read_resource"):
                 return Decision.CONFIRM, f"敏感路径：{blacklist_reason}"
             return Decision.DENY, f"命中黑名单：{blacklist_reason}"
+
+        # 工具名黑名单（第三类底线，独立于命令/路径黑名单）
+        tool_blacklist_reason = self._matches_tool_blacklist(tool_name)
+        if tool_blacklist_reason:
+            return Decision.DENY, f"命中工具名黑名单：{tool_blacklist_reason}"
 
         if self.mode == PermissionMode.ASK:
             return self._check_ask(tool_name, args)
@@ -208,11 +236,14 @@ class PermissionEngine:
         if tool_name in ("write_file", "execute", "spawn_agent"):
             return Decision.CONFIRM, "Ask permissions 模式要求确认每个修改性操作"
 
-        if tool_name in ("read_file", "search"):
-            path = args.get("path", ".")
+        if tool_name in ("read_file", "search", "read_resource"):
+            path = args.get("path", args.get("uri", "."))
             if not self._inside_sandbox(path):
                 return Decision.CONFIRM, "越界读取"
-        return Decision.ALLOW, ""
+        # 内置只读工具到此已 ALLOW；未知名/外部工具需确认
+        if tool_name in ("read_file", "search", "write_file", "execute", "spawn_agent", "read_resource"):
+            return Decision.ALLOW, ""
+        return Decision.CONFIRM, "未知工具，需确认"
 
     def _check_accept_edits(self, tool_name: str, args: dict) -> tuple[Decision, str]:
         if tool_name == "write_file":
@@ -221,8 +252,8 @@ class PermissionEngine:
                 return Decision.ALLOW, ""
             return Decision.CONFIRM, "写入项目外路径"
 
-        if tool_name in ("read_file", "search"):
-            path = args.get("path", ".")
+        if tool_name in ("read_file", "search", "read_resource"):
+            path = args.get("path", args.get("uri", "."))
             if self._inside_sandbox(path):
                 return Decision.ALLOW, ""
             return Decision.CONFIRM, "读取项目外路径"
@@ -230,14 +261,15 @@ class PermissionEngine:
         if tool_name in ("execute", "spawn_agent"):
             return Decision.CONFIRM, "执行 shell 命令或生成子 Agent"
 
-        return Decision.ALLOW, ""
+        # 内置工具到此已处理；未知名/外部工具默认需确认
+        return Decision.CONFIRM, "未知工具，需确认"
 
     def _check_plan(self, tool_name: str, args: dict) -> tuple[Decision, str]:
         if self._plan is None:
             return Decision.DENY, "Plan mode 下尚未批准 Plan"
 
-        if tool_name in ("read_file", "search"):
-            path = args.get("path", ".")
+        if tool_name in ("read_file", "search", "read_resource"):
+            path = args.get("path", args.get("uri", "."))
             if self._inside_sandbox(path):
                 return Decision.ALLOW, ""
             return Decision.CONFIRM, "Plan mode 下读取项目外路径"
@@ -263,7 +295,10 @@ class PermissionEngine:
             if tasks:
                 return tasks[0] if isinstance(tasks, list) else str(tasks)
             return ""
-        return ""
+        if tool_name == "read_resource":
+            return args.get("uri", "")
+        # 未知工具（含 MCP 外部工具）：返回参数 JSON 文本，供 Plan mode 匹配
+        return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
     def _inside_sandbox(self, path_str: str) -> bool:
         try:
@@ -281,10 +316,18 @@ class PermissionEngine:
             for pattern in self.blacklist.commands:
                 if pattern.search(target):
                     return f"命令黑名单匹配 {pattern.pattern}"
+        # read_resource 的 URI 不是文件路径，不走路径黑名单，只走工具名黑名单
         if tool_name in ("read_file", "write_file", "search"):
             for pattern in self.blacklist.paths:
                 if pattern.search(target):
                     return f"路径黑名单匹配 {pattern.pattern}"
+        return None
+
+    def _matches_tool_blacklist(self, tool_name: str) -> str | None:
+        """工具名黑名单：按 mcp__server__tool 全名或通配匹配，命中返回原因。"""
+        for pattern in self.blacklist.tools:
+            if pattern.search(tool_name):
+                return f"工具名黑名单匹配 {pattern.pattern}"
         return None
 
     def _plan_allows(self, tool_name: str, target: str) -> bool:
@@ -329,6 +372,9 @@ def build_engine(
     blacklist_paths: list[str],
     interactive: bool = True,
     confirm_callback: ConfirmCallback | None = None,
+    blacklist_tools: list[str] | None = None,
+    auto_approve_tools: set[str] | None = None,
+    readonly_tool_judge: Callable[[str], bool] | None = None,
 ) -> PermissionEngine:
     """从原始配置构造 PermissionEngine。"""
     if isinstance(mode, str):
@@ -336,6 +382,7 @@ def build_engine(
     blacklist = Blacklist(
         commands=[re.compile(p, re.IGNORECASE) for p in blacklist_commands],
         paths=[re.compile(p, re.IGNORECASE) for p in blacklist_paths],
+        tools=[re.compile(p, re.IGNORECASE) for p in (blacklist_tools or [])],
     )
     return PermissionEngine(
         mode=mode,
@@ -344,4 +391,6 @@ def build_engine(
         audit_logger=AuditLogger(),
         interactive=interactive,
         confirm_callback=confirm_callback,
+        auto_approve_tools=auto_approve_tools,
+        readonly_tool_judge=readonly_tool_judge,
     )

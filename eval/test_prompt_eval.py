@@ -43,15 +43,6 @@ async def test_plan_任务提示注入(tools, scripted_provider):
     assert "制定实现计划" in content
 
 
-async def test_显式任务覆盖关键词(tools, scripted_provider):
-    provider = scripted_provider([Message(role="assistant", content="好的。")])
-    loop = AgentLoop(provider=provider, tools=tools, renderer=None)
-    await loop.run("重构这段代码", explicit_task="plan")
-    content = _system_msg(loop)
-    assert "制定实现计划" in content
-    assert "实现新功能" not in content
-
-
 async def test_系统提示包含工具描述(tools, scripted_provider):
     provider = scripted_provider([Message(role="assistant", content="好的。")])
     loop = AgentLoop(provider=provider, tools=tools, renderer=None)
