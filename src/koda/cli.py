@@ -2,11 +2,20 @@
 import argparse
 import asyncio
 import sys
+from pathlib import Path
+
 from koda.config import load_config
 from koda.llm.claude import ClaudeProvider
 from koda.llm.openai import OpenAIProvider
 from koda.llm.react import ReActProvider
 from koda.agent.loop import AgentLoop
+from koda.permissions import (
+    PermissionMode,
+    build_engine,
+    detect_sandbox_root,
+    load_policy,
+    merge_policy,
+)
 from koda.tools.base import ToolRegistry
 from koda.tools.read_file import ReadFileTool
 from koda.tools.write_file import WriteFileTool
@@ -47,14 +56,49 @@ def create_provider(config: dict):
         )
 
 
-def create_tools(provider) -> ToolRegistry:
+def create_permission_engine(config: dict, interactive: bool) -> tuple:
+    """根据配置构造 PermissionEngine，返回 (engine, error_message)。"""
+    policy_path = Path(config["policy_file"])
+    policy = merge_policy(load_policy(policy_path))
+
+    mode = config["permission_mode"] or policy.mode
+    if not mode:
+        mode = "accept-edits"
+
+    if not interactive and mode in ("ask", "plan"):
+        return None, "非交互环境下不能使用 ask 或 plan 权限模式。"
+
+    try:
+        mode_enum = PermissionMode(mode)
+    except ValueError:
+        return None, f"未知的权限模式: {mode}"
+
+    if not interactive and mode_enum == PermissionMode.ACCEPT_EDITS:
+        # 非交互且没有显式指定模式时，应该拒绝；如果显式指定了 accept-edits，则允许
+        if not config["permission_mode"]:
+            return None, "非交互环境必须显式指定权限模式（如 --permission-mode bypass）。"
+
+    sandbox_root = detect_sandbox_root(
+        env_override=config["sandbox_root"] or policy.sandbox_root
+    )
+    engine = build_engine(
+        mode_enum,
+        sandbox_root,
+        policy.blacklist_commands,
+        policy.blacklist_paths,
+        interactive=interactive,
+    )
+    return engine, ""
+
+
+def create_tools(provider, permission_engine=None) -> ToolRegistry:
     """构造工具注册表。"""
     tools = ToolRegistry()
     tools.register(ReadFileTool())
     tools.register(WriteFileTool())
     tools.register(ExecuteTool())
     tools.register(SearchTool())
-    tools.register(SpawnAgentTool(provider=provider, tools=tools))
+    tools.register(SpawnAgentTool(provider=provider, tools=tools, permission_engine=permission_engine))
     return tools
 
 
@@ -79,7 +123,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--task", default=None,
-        help="显式选择任务提示词（如 implement/refactor/debug）",
+        help="显式选择任务提示词（如 implement/plan）",
+    )
+    parser.add_argument(
+        "--permission-mode",
+        choices=["ask", "accept-edits", "plan", "bypass"],
+        help="权限模式（默认 accept-edits）",
     )
     args = parser.parse_args()
 
@@ -88,6 +137,8 @@ def main() -> None:
         config["provider"] = args.provider
     if args.model:
         config["model"] = args.model
+    if args.permission_mode:
+        config["permission_mode"] = args.permission_mode
 
     provider_name = config["provider"]
     if provider_name == "claude" and not config["anthropic_api_key"]:
@@ -101,11 +152,23 @@ def main() -> None:
     if provider is None:
         sys.exit(1)
 
+    interactive = sys.stdin.isatty()
+    permission_engine, err = create_permission_engine(config, interactive)
+    if permission_engine is None:
+        print(f"错误：{err}", file=sys.stderr)
+        sys.exit(1)
+
     renderer = RichRenderer()
-    tools = create_tools(provider)
+    tools = create_tools(provider, permission_engine=permission_engine)
     prompt_composer = load_default_prompts()
 
-    loop = AgentLoop(provider=provider, tools=tools, renderer=renderer, prompt_composer=prompt_composer)
+    loop = AgentLoop(
+        provider=provider,
+        tools=tools,
+        renderer=renderer,
+        prompt_composer=prompt_composer,
+        permission_engine=permission_engine,
+    )
 
     explicit_task = args.task
 
@@ -127,14 +190,25 @@ def main() -> None:
         if not stripped:
             continue
         if stripped.startswith("/mode "):
-            explicit_task = stripped.split(None, 1)[1]
-            print(f"已切换任务模式: {explicit_task}")
+            token = stripped.split(None, 1)[1]
+            if token in {m.value for m in PermissionMode}:
+                if not interactive and token in ("ask", "plan"):
+                    print("错误：非交互环境下不能切换到 ask/plan 模式。")
+                    continue
+                permission_engine.switch_mode(PermissionMode(token))
+                print(f"已切换权限模式: {token}")
+            else:
+                explicit_task = token
+                print(f"已切换任务模式: {explicit_task}")
             continue
         if stripped == "/help":
             print("可用命令：")
             print("  quit              退出")
-            print("  /mode <task>      切换任务模式")
+            print("  /mode <mode>      切换任务/权限模式")
             print("  /help             显示此帮助")
+            print("可用权限模式：")
+            for m in PermissionMode:
+                print(f"  {m.value}")
             print("可用任务模式：")
             for name in prompt_composer.list_tasks():
                 print(f"  {name}")

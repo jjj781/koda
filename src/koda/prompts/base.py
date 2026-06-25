@@ -12,7 +12,7 @@ class MatchRule:
     """任务 prompt 的匹配规则。
 
     - keyword: 当用户输入包含任一 patterns 时命中；
-    - command: 当用户输入以 value 开头时命中（如 /mode refactor）。
+    - command: 当用户输入以 value 开头时命中（如 /mode plan）。
     """
 
     type: Literal["keyword", "command"]

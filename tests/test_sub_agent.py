@@ -1,4 +1,5 @@
 from koda.agent.sub_agent import run_sub_agent, _make_sub_tools
+from koda.permissions.engine import PermissionMode
 from koda.tools.base import ToolRegistry
 from koda.llm.types import Message, ToolCall
 
@@ -25,6 +26,15 @@ class EchoTool:
 
     async def execute(self, text=""):
         return f"ECHO: {text}"
+
+
+class ExecuteTool:
+    name = "execute"
+    description = "x"
+    parameters = {"type": "object", "properties": {}}
+
+    async def execute(self, **kw):
+        return "executed"
 
 
 def _registry_with_echo():
@@ -54,11 +64,28 @@ def test_make_sub_tools_默认排除_spawn_agent():
     parent.register(EchoTool())
     parent.register(FakeSpawn())
 
-    sub = _make_sub_tools(parent, allowed=None)
+    sub = _make_sub_tools(parent, allowed=None, permission_mode=PermissionMode.ASK)
     schemas = sub.get_schemas()
     names = [s["name"] for s in schemas]
     assert "echo" in names
     assert "spawn_agent" not in names
+
+
+def test_make_sub_tools_accept_edits_默认禁用_execute():
+    class ReadTool:
+        name = "read_file"
+        description = "x"
+        parameters = {"type": "object", "properties": {}}
+        async def execute(self, **kw): return ""
+
+    parent = ToolRegistry()
+    parent.register(ReadTool())
+    parent.register(ExecuteTool())
+
+    sub = _make_sub_tools(parent, allowed=None, permission_mode=PermissionMode.ACCEPT_EDITS)
+    names = [s["name"] for s in sub.get_schemas()]
+    assert "read_file" in names
+    assert "execute" not in names
 
 
 def test_make_sub_tools_白名单进一步收窄():
@@ -72,6 +99,6 @@ def test_make_sub_tools_白名单进一步收窄():
     parent.register(EchoTool())
     parent.register(Other())
 
-    sub = _make_sub_tools(parent, allowed=["echo"])
+    sub = _make_sub_tools(parent, allowed=["echo"], permission_mode=PermissionMode.ASK)
     names = [s["name"] for s in sub.get_schemas()]
     assert names == ["echo"]

@@ -15,18 +15,13 @@ def router():
         match_rules=(MatchRule(type="keyword", patterns=("写", "实现")),),
     ))
     registry.register(TaskPrompt(
-        name="refactor",
-        content="refactor",
+        name="review",
+        content="review",
         priority=60,
         match_rules=(
-            MatchRule(type="keyword", patterns=("重构",)),
-            MatchRule(type="command", value="/refactor"),
+            MatchRule(type="keyword", patterns=("审查", "review")),
+            MatchRule(type="command", value="/review"),
         ),
-    ))
-    registry.register(TaskPrompt(
-        name="debug",
-        content="debug",
-        match_rules=(MatchRule(type="keyword", patterns=("bug", "修复")),),
     ))
     registry.register(TaskPrompt(
         name="plan",
@@ -50,13 +45,13 @@ def test_router_plan_命令命中(router):
 
 
 def test_router_显式任务优先(router):
-    task = router.route("随便说什么", explicit_task="debug")
-    assert task.name == "debug"
+    task = router.route("随便说什么", explicit_task="review")
+    assert task.name == "review"
 
 
 def test_router_命令命中(router):
-    task = router.route("/refactor 改写这个")
-    assert task.name == "refactor"
+    task = router.route("/review 检查这段代码")
+    assert task.name == "review"
 
 
 def test_router_关键词命中(router):
@@ -65,9 +60,9 @@ def test_router_关键词命中(router):
 
 
 def test_router_多命中按优先级排序(router):
-    # "实现一个重构" 同时命中 implement 和 refactor；refactor 有两条规则且 priority 更高
-    task = router.route("实现一个重构")
-    assert task.name == "refactor"
+    # "实现一个审查" 同时命中 implement 和 review；review 优先级更高
+    task = router.route("实现一个审查")
+    assert task.name == "review"
 
 
 def test_router_无命中fallback(router):

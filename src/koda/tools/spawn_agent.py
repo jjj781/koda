@@ -28,9 +28,10 @@ class SpawnAgentTool(Tool):
         "required": [],
     }
 
-    def __init__(self, provider, tools):
+    def __init__(self, provider, tools, permission_engine=None):
         self._provider = provider
         self._tools = tools
+        self._permission_engine = permission_engine
 
     async def execute(self, task: str = "", tasks: list[str] | None = None) -> str:
         from koda.agent.sub_agent import run_sub_agent
@@ -43,12 +44,14 @@ class SpawnAgentTool(Tool):
             return await run_sub_agent(
                 task_list[0], self._provider, self._tools,
                 renderer=None, allowed_tools=None,
+                permission_engine=self._permission_engine,
             )
 
         # 并行执行：各子 Agent 静默运行，避免输出交错。
         coros = [
             run_sub_agent(t, self._provider, self._tools,
-                          renderer=None, allowed_tools=None)
+                          renderer=None, allowed_tools=None,
+                          permission_engine=self._permission_engine)
             for t in task_list
         ]
         results = await asyncio.gather(*coros, return_exceptions=True)
