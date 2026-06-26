@@ -28,6 +28,7 @@ from koda.tools.spawn_agent import SpawnAgentTool
 from koda.tui.renderer import RichRenderer
 
 from koda.prompts.loader import load_default_prompts
+from koda.commands import CommandRegistry, ModeCommand, HelpCommand, McpCommand
 
 VERSION = "0.1.0"
 
@@ -213,6 +214,12 @@ async def _async_main(args) -> None:
         compactor=compactor,
     )
 
+    # 组装 slash command 内置命令框架
+    commands = CommandRegistry()
+    commands.register(ModeCommand(permission_engine, interactive))
+    commands.register(McpCommand(mcp_registry))
+    commands.register(HelpCommand(commands))
+
     try:
         if args.prompt:
             response = await loop.run(args.prompt)
@@ -231,62 +238,16 @@ async def _async_main(args) -> None:
                 break
             if not stripped:
                 continue
-            if stripped.startswith("/mode "):
-                token = stripped.split(None, 1)[1]
-                if token in {m.value for m in PermissionMode}:
-                    if not interactive and token in ("ask", "plan"):
-                        print("错误：非交互环境下不能切换到 ask/plan 模式。")
-                        continue
-                    permission_engine.switch_mode(PermissionMode(token))
-                    print(f"已切换权限模式: {token}")
-                else:
-                    print(f"错误：未知权限模式 '{token}'。可用模式: {', '.join(m.value for m in PermissionMode)}")
-                continue
-            if stripped == "/help":
-                print("可用命令：")
-                print("  quit              退出")
-                print("  /mode <mode>      切换权限模式")
-                print("  /mcp              列出 MCP Prompt templates")
-                print("  /mcp <server>.<prompt> arg1=v1 ...  调用 MCP Prompt template")
-                print("  /help             显示此帮助")
-                print("可用权限模式：")
-                for m in PermissionMode:
-                    print(f"  {m.value}")
-                continue
-            if stripped.startswith("/mcp"):
-                parts = stripped.split(None, 1)
-                if len(parts) == 1 or not parts[1]:
-                    # 列出所有 prompt templates
-                    all_prompts = mcp_registry.list_all_prompts()
-                    if not all_prompts:
-                        print("暂无可用的 MCP Prompt templates。")
-                    else:
-                        print("可用 MCP Prompt templates：")
-                        for srv, name, desc in all_prompts:
-                            desc_str = f" — {desc}" if desc else ""
-                            print(f"  {srv}.{name}{desc_str}")
-                    continue
-                # 解析 /mcp <server>.<prompt> arg1=v1 arg2=v2
-                prompt_part = parts[1]
-                prompt_tokens = prompt_part.split()
-                server_prompt = prompt_tokens[0]
-                if "." not in server_prompt:
-                    print("错误：格式为 /mcp <server>.<prompt> arg1=v1 ...")
-                    continue
-                server_name, prompt_name = server_prompt.split(".", 1)
-                prompt_args = {}
-                for tok in prompt_tokens[1:]:
-                    if "=" in tok:
-                        k, v = tok.split("=", 1)
-                        prompt_args[k] = v
-                try:
-                    messages = await mcp_registry.get_prompt(server_name, prompt_name, prompt_args)
-                    # 拍平成文本作为 user_input 传给 loop.run()
-                    flat_text = "\n\n".join(f"[{m['role']}] {m['content']}" for m in messages)
-                    response = await loop.run(flat_text)
+            if stripped.startswith("/"):
+                result = await commands.dispatch(stripped)
+                if result is None:
+                    # 未命中本地命令，原样送 LLM（让 PromptRouter 的 command trigger 接管）
+                    response = await loop.run(user_input)
                     _print_response(provider, response)
-                except MCPConnectionError as e:
-                    print(f"错误: {e}")
+                elif result.action == "inject":
+                    response = await loop.run(result.text)
+                    _print_response(provider, response)
+                # handled: 命令已自行打印，继续 prompt
                 continue
             response = await loop.run(user_input)
             _print_response(provider, response)

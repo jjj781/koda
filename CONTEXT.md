@@ -6,6 +6,8 @@ Koda 是一个命令行 AI Coding Agent。本上下文定义它在执行工具�
 
 随着上下文压缩（Compaction）能力引入，本上下文还覆盖 Koda 如何在有限 Token 预算内长时间运行——何时压缩对话历史、压缩成什么形态、以及压缩失败时如何降级。注意这里的 "Context" 指**对话历史所占的模型上下文窗口**，与 MCP 的 "Model Context Protocol"（协议名）、提示词层的 `SessionContext`（拼提示词时的会话上下文）是三个不同的东西，三者同名但不同物。
 
+随着 Slash 命令框架引入，本上下文还覆盖 Koda 如何把交互式 REPL 里以 `/` 开头的用户输入分作两类——由进程本地拦截执行的 **Slash command** 与由 prompt 路由匹配的 **command trigger**——以及二者如何靠命令名空间分隔、避免互相遮蔽。
+
 ## Language
 
 **Permission mode（权限模式）**：
@@ -95,6 +97,25 @@ _Avoid_: 把它和 MCP 的 Prompt template 混为一谈。
 MCP server 暴露的、带参数的提示词模板，client 用 `prompts/get` 取回渲染后的**消息列表**（可能是多轮对话片段）。它本质是"server 提供的、可参数化的对话片段"，与 Koda 的 **Prompt**（单块文本、走 PromptRegistry/PromptComposer）语义不同。**两者同名但不同物**，接入路径也独立——Prompt template 不注册进 `PromptRegistry`、不走 `PromptComposer`，而是通过单独的机制暴露给用户/LLM。这一术语分叉是有意为之，防止"把 MCP prompt 接进 prompts 系统"被误读为塞进 PromptRegistry。
 _Flagged ambiguity_: "prompt" 一词在 Koda 与 MCP 两个语境下指代不同的东西，必须根据上下文区分。
 
+## Slash 命令
+
+**Slash command（斜杠命令）**：
+用户在交互式 REPL 里输入、以 `/` 开头、由 Koda 进程**本地拦截并直接执行**的命令，不进 LLM（除非命令自身把产物注入对话）。由 `Command` 基类 + `CommandRegistry` 注册表 + REPL 派发器组成框架；`/mode`、`/help`、`/mcp` 是其内置命令。派发器在 REPL 循环里对 `/` 开头的输入按"首 token 精确匹配"查表，命中即执行、根据 `CommandResult` 决定后续动作。当本上下文单说"slash command"或"命令"时，默认指这一类。
+_Avoid_: 把它和 prompt 路由的 command trigger 混为一谈。
+
+**Command（命令基类）**：
+Slash command 框架里所有内置命令的抽象基类（`src/koda/commands/base.py`），对齐 `Tool`/`PromptTemplate` 的"基类 + 注册表"范式。命令所需的外部依赖（`PermissionEngine`、`MCPRegistry`、`AgentLoop`、renderer 等）在构造期注入，`execute(args_str)` 只接收解析后的参数字符串。与 MCP 的 `Tool`（外部工具）无关——Command 是本地控制命令，不是 LLM 可调用的工具。
+
+**CommandRegistry（命令注册表）**：
+注册并派发 Slash command 的组件（`src/koda/commands/registry.py`），对齐 `ToolRegistry`/`PromptRegistry`。提供 `register`/`route`/`list_commands`/`dispatch`：`dispatch(input)` 对 `/` 开头的输入做首 token 精确匹配，命中返回 `CommandResult`、未命中返回 `None`（让 REPL 据此把输入原样送 `loop.run()`）。派发逻辑做成 registry 的方法，不另造独立的 Dispatcher 类。
+
+**CommandResult（命令执行结果）**：
+命令 `execute` 的返回值，二态 dataclass：`action="handled"`（命令已自行处理完毕、已打印，REPL 继续 prompt 下一轮，不进 LLM）或 `action="inject"`（命令返回一段 `text`，REPL 把它当 user_input 传给 `loop.run()`、进 LLM 对话）。命令的终端输出由命令自己通过注入的 renderer 打印，`CommandResult` 只表达"后续动作"不表达"打印什么"；命令出错（非法参数、调用失败）归入 `handled`——错误已自行打印、不进 LLM，不设专门的 error 态。
+
+**command trigger（命令触发词）**：
+prompt 路由系统里 `MatchRule(type="command")` 的触发词，以 `/` 开头，匹配后**进 `loop.run()`**、由 `PromptRouter` 加载对应的 `TaskPrompt`。`/plan`、`/implement` 属此类。它们**不注册进 `CommandRegistry`、不被 Slash command 框架拦截**——REPL 派发器未命中后，输入原样送 LLM，由 PromptRouter 的 MatchRule 接管。与 **Slash command** 同样以 `/` 开头，但归属不同子系统（prompt 注入 vs 本地执行），二者同名不同物。
+_Flagged ambiguity_: "以 `/` 开头的输入"在 Koda 里分属 Slash command（本地拦截）与 command trigger（prompt 路由）两套机制，最易混淆。判定依据：在 `CommandRegistry` 里注册的是 Slash command，在 `MatchRule(command)` 里声明的是 command trigger；派发器本地优先，命中 Slash command 即终止，未命中才轮到 command trigger。详见 ADR 0003。
+
 ## 上下文压缩（Compaction）
 
 **Context window（上下文窗口）**：
@@ -171,3 +192,11 @@ _Flagged ambiguity_: "context" 在 Koda 三个子系统中指代不同东西，�
 > 开发者：文档里到处写"context"，到底指哪个？
 >
 > 领域专家：看上下文。MCP 那章的 Context 是协议名；提示词那章的 `SessionContext` 是拼 prompt 用的；压缩这章的 Context 指对话历史占的窗口。三者同名不同物，所以压缩能力我们故意叫 Compaction 不叫 Context management，避开混淆。
+>
+> 开发者：我在 REPL 敲 `/plan`，它是 Slash command 吗？为什么它不在 `CommandRegistry` 里？
+>
+> 领域专家：不是。`/plan` 是 command trigger——prompt 路由里 `MatchRule(command, "/plan")` 的触发词。REPL 派发器先查 `CommandRegistry`，没命中 `/plan`，就把输入原样送 `loop.run()`，由 PromptRouter 加载 `PLAN_PROMPT`。Slash command 框架只管 `/mode`、`/help`、`/mcp` 这类本地拦截命令，不碰 trigger。
+>
+> 开发者：那我要是给框架新注册一个叫 `/plan` 的 Slash command 会怎样？
+>
+> 领域专家：会遮蔽 trigger。派发器本地优先、命中即终止，`/plan` 会被你的新命令拦截执行、永远轮不到 prompt 路由，`PLAN_PROMPT` 就加载不到了。所以新增 Slash command 必须避开已占用的 trigger 名——这是分叉带来的唯一约束，靠命名约定维持。
