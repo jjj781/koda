@@ -4,6 +4,8 @@ Koda 是一个命令行 AI Coding Agent。本上下文定义它在执行工具�
 
 随着 MCP（Model Context Protocol）集成，本上下文也覆盖 Koda 如何把外部 MCP server 暴露的能力接入自身的工具/资源/提示词体系，以及这些外部能力如何穿过既有的权限边界。
 
+随着上下文压缩（Compaction）能力引入，本上下文还覆盖 Koda 如何在有限 Token 预算内长时间运行——何时压缩对话历史、压缩成什么形态、以及压缩失败时如何降级。注意这里的 "Context" 指**对话历史所占的模型上下文窗口**，与 MCP 的 "Model Context Protocol"（协议名）、提示词层的 `SessionContext`（拼提示词时的会话上下文）是三个不同的东西，三者同名但不同物。
+
 ## Language
 
 **Permission mode（权限模式）**：
@@ -93,6 +95,41 @@ _Avoid_: 把它和 MCP 的 Prompt template 混为一谈。
 MCP server 暴露的、带参数的提示词模板，client 用 `prompts/get` 取回渲染后的**消息列表**（可能是多轮对话片段）。它本质是"server 提供的、可参数化的对话片段"，与 Koda 的 **Prompt**（单块文本、走 PromptRegistry/PromptComposer）语义不同。**两者同名但不同物**，接入路径也独立——Prompt template 不注册进 `PromptRegistry`、不走 `PromptComposer`，而是通过单独的机制暴露给用户/LLM。这一术语分叉是有意为之，防止"把 MCP prompt 接进 prompts 系统"被误读为塞进 PromptRegistry。
 _Flagged ambiguity_: "prompt" 一词在 Koda 与 MCP 两个语境下指代不同的东西，必须根据上下文区分。
 
+## 上下文压缩（Compaction）
+
+**Context window（上下文窗口）**：
+单个 LLM 模型一次调用能接收的输入 Token 上限，由模型本身决定（如 Claude 200k）。Koda 通过 provider 自报该值（`provider.context_window`），不写死。它与 adapter 里 `max_tokens=4096` 是两个不同的数字——后者是**输出**上限，前者是**输入**预算。AgentLoop 据此决定何时压缩。
+_Avoid_: 把它和 `max_tokens`（输出上限）混为一谈。
+
+**Token budget（Token 预算）**：
+Compactor 用来判断"是否该压缩"的 Token 阈值，派生自 Context window。设高低两个水位：低水位（如窗口 60%）触发压缩，高水位（如 40%）是压缩后的回落目标。预算 = system 消息 + 全部历史 messages + tools schema 三者 Token 之和，与 API 实际计费口径一致；只数 messages 会漏算 system 和工具定义、使水位偏低。
+
+**Token counter（Token 计数器）**：
+用 tiktoken 在本地估算 Token 数的组件，对 Claude 模型为近似计数（Claude tokenizer 不公开，通常偏差 5–15%）。之所以不用 provider 原生 `count_tokens` API：多 provider 架构下 OpenAI/本地模型没有对等接口，且每轮多一次网络往返；tiktoken 离线、可重复、对所有 provider 统一。
+
+**Tool turn（工具轮次）**：
+对话历史中最小不可分割的单元：一条 `assistant`（含 `tool_calls`）消息 + 紧随其后的所有 `tool_result` 消息。它既覆盖了既有 `_truncate_history` 的"tool_use/tool_result 配对保护"约束（Anthropic API 要求两者成对出现），又是压缩的天然单元——一次压缩以若干个 Tool turn 为一组压成一段摘要，不会把一个完整的"调用→结果→决策"推理过程腰斩。
+_Avoid_: 配对（pair）——那只描述结构约束，没表达"压缩单元"语义。
+
+**Compaction（压缩）**：
+当 Token budget 超过低水位时，把最旧的一批 Tool turn 调用 LLM 压成一段摘要、插回历史头部，使总 Token 回落到高水位以下的操作。采用**双水位线主动压**：不等撞墙才压（否则摘要调用本身要带被压轮次、可能自撞窗口），而是在"还有余量"时主动压一批。与既有按消息条数裁剪的 `_truncate_history`（保留作兜底）相对——后者只丢弃不总结、不知道 Token 数。
+
+**Compactor（压缩器）**：
+独立组件（`src/koda/agent/compactor.py`），封装 Token 计数 + 按工具轮次分组 + 调用 provider 生成摘要 + 插回历史。作为可选依赖注入 `AgentLoop`（与 `prompt_composer`、`permission_engine` 同为可选注入风格）。**仅主 Agent 注入**——子 Agent 是独立 AgentLoop 且历史结束即丢，给它压缩等于白做一次摘要调用；子 Agent 走默认不压缩路径。
+
+**Compaction summary（压缩摘要）**：
+压缩产物，以**单条 `role=user` 消息**形态插在 system 之后、近期原始历史之前，内容形如"[过往会话摘要] …"。采用**单条滚动**：再次压缩时把"旧摘要 + 新被压轮次"一起重新压成一条新摘要、覆盖原位，而非累积多条。角色定为 user 而非 system，是为满足 Anthropic API"首个非 system 消息必须是 user"的硬约束，且不与 PromptComposer 管辖的 messages[0] system 冲突。
+
+**Compaction summary content（压缩摘要内容规范）**：
+摘要须保留五类信息：用户原始意图与约束、已做出的关键决策及理由、已读改过的文件与要点、未完成事项/下一步、当前遇到的错误与假设。由独立的摘要提示词（一个不走 PromptComposer、专供摘要调用使用的 `SystemPrompt`）约束。专为"长任务失忆后能接着干"设计——纯过程叙事或纯事实清单都会丢失"为什么"与"还没做什么"，导致重入后重复已做步骤。
+
+**Compaction fallback（压缩降级）**：
+摘要那次 LLM 调用失败（网络错、限流、空返回）时的降级策略：记一条警告后**按 Token 硬裁**——从最旧 Tool turn 开始直接丢弃（不生成摘要），直到降到高水位以下。丢记忆但不崩、能继续跑。与既有 `_truncate_history` 同源（都是丢不总结），作为 Compactor 失败时的兜底。
+
+**Context（歧义术语）**：
+在 Koda 语境下 "Context" 至少三义：① **Model Context Protocol** 的 Context（MCP 协议名，外部能力来源）；② 提示词层的 `SessionContext`（拼提示词时所需的 tools + user_input 上下文）；③ 上下文压缩的 Context（对话历史所占的模型上下文窗口，见 Context window）。三者同名但不同物，必须根据上下文区分。新增压缩能力时刻意用 **Compaction** 系列命名（Compactor / Token budget / Compaction summary），回避用 "Context" 单独指代"消息历史管理"，以免与①②混淆。
+_Flagged ambiguity_: "context" 在 Koda 三个子系统中指代不同东西，是最易混淆的术语。
+
 ## Example dialogue
 
 > 开发者：Koda 现在运行在 Plan mode，它想执行一条不在已批准计划里的 `execute` 命令，会怎么样？
@@ -114,3 +151,23 @@ _Flagged ambiguity_: "prompt" 一词在 Koda 与 MCP 两个语境下指代不同
 > 开发者：那 MCP 配置为什么用 JSON，policy 用 YAML？
 >
 > 领域专家：故意的。MCP server 清单要能直接抄 Claude Code / Cursor 的配置，那个生态是 JSON；policy 是 Koda 私有的，YAML 可读性更好。用生态格式换兼容性，值得这个分叉。
+>
+> 开发者：Koda 跑长任务，历史越来越长，它怎么不撞 Context window？
+>
+> 领域专家：靠 Compaction。Compactor 每轮调用前数 Token——system、历史 messages、tools schema 三项一起算。总 Token 超过低水位（窗口的 60%）就主动压一批最旧的 Tool turn，调同一个 provider 生成一段 Compaction summary 插回头部，压到高水位（40%）以下。
+>
+> 开发者：为什么不等到快撞墙了再压？
+>
+> 领域专家：因为摘要那次 LLM 调用本身要把被压的 Tool turn 塞进去当输入。等撞墙才压，摘要调用自己就可能超窗口。双水位线就是留出余量，让压缩发生在"还安全"的时候。
+>
+> 开发者：那摘要要是调用失败了呢？历史已经很长了。
+>
+> 领域专家：走 Compaction fallback——记条警告，然后按 Token 硬裁，从最旧 Tool turn 直接丢，丢到高水位以下。丢记忆但不崩，能接着跑。摘要白做总比整个会话卡死强。
+>
+> 开发者：子 Agent 也压缩吗？它也有自己的历史。
+>
+> 领域专家：不压缩。子 Agent 是独立 AgentLoop，任务结束历史就丢。给它装 Compactor，万一触发压缩，摘要随子 Agent 结束而丢，白费一次调用。所以只在主 Agent 注入 Compactor。
+>
+> 开发者：文档里到处写"context"，到底指哪个？
+>
+> 领域专家：看上下文。MCP 那章的 Context 是协议名；提示词那章的 `SessionContext` 是拼 prompt 用的；压缩这章的 Context 指对话历史占的窗口。三者同名不同物，所以压缩能力我们故意叫 Compaction 不叫 Context management，避开混淆。

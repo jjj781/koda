@@ -1,8 +1,17 @@
 """Anthropic Claude provider 适配器。"""
 import json
 from anthropic import AsyncAnthropic
-from koda.llm.base import AbstractProvider
+from koda.llm.base import AbstractProvider, DEFAULT_CONTEXT_WINDOW
 from koda.llm.types import Message, ToolCall
+
+_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
+    "claude-3-5-sonnet-20241022": 200_000,
+    "claude-3-5-haiku-20241022": 200_000,
+    "claude-3-opus-20240229": 200_000,
+    "claude-sonnet-4-20250514": 200_000,
+    "claude-opus-4-20250514": 200_000,
+    "claude-haiku-4-20250414": 200_000,
+}
 
 
 def _to_anthropic_tool(schema: dict) -> dict:
@@ -61,6 +70,7 @@ class ClaudeProvider(AbstractProvider):
     def __init__(self, api_key: str, base_url: str = "", model: str = "claude-3-5-sonnet-20241022"):
         self.api_key = api_key
         self.model = model
+        self.context_window = _CLAUDE_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOW)
         kwargs = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url

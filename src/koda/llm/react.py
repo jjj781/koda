@@ -25,6 +25,7 @@ class ReActProvider(AbstractProvider):
 
     def __init__(self, inner_provider: AbstractProvider):
         self._inner = inner_provider
+        self.context_window = inner_provider.context_window
 
     async def chat(self, messages: list[Message], tools: list[dict]) -> Message:
         if not tools:

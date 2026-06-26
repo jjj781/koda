@@ -1,8 +1,22 @@
 """OpenAI provider 适配器。"""
 import json
 from openai import AsyncOpenAI
-from koda.llm.base import AbstractProvider
+from koda.llm.base import AbstractProvider, DEFAULT_CONTEXT_WINDOW
 from koda.llm.types import Message, ToolCall
+
+_OPENAI_CONTEXT_WINDOWS: dict[str, int] = {
+    "gpt-4o": 128_000,
+    "gpt-4o-mini": 128_000,
+    "gpt-4-turbo": 128_000,
+    "gpt-4-turbo-preview": 128_000,
+    "gpt-4": 8_192,
+    "gpt-3.5-turbo": 16_385,
+    "o1": 200_000,
+    "o1-mini": 128_000,
+    "o1-pro": 200_000,
+    "o3": 200_000,
+    "o3-mini": 200_000,
+}
 
 
 def _to_openai_messages(messages: list[Message]) -> list[dict]:
@@ -69,6 +83,7 @@ class OpenAIProvider(AbstractProvider):
     def __init__(self, api_key: str, base_url: str = "", model: str = "gpt-4o"):
         self.api_key = api_key
         self.model = model
+        self.context_window = _OPENAI_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOW)
         kwargs = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url

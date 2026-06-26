@@ -4,6 +4,8 @@ import asyncio
 import sys
 from pathlib import Path
 
+from koda.agent.compactor import Compactor, CompactorConfig
+from koda.agent.token_counter import TokenCounter
 from koda.config import load_config
 from koda.llm.claude import ClaudeProvider
 from koda.llm.openai import OpenAIProvider
@@ -192,12 +194,23 @@ async def _async_main(args) -> None:
 
     prompt_composer = load_default_prompts()
 
+    # 构造上下文压缩器（Compactor），仅主 Agent 注入
+    token_counter = TokenCounter()
+    compactor_config = CompactorConfig(context_window=provider.context_window)
+    compactor = Compactor(
+        provider=provider,
+        token_counter=token_counter,
+        config=compactor_config,
+        renderer=renderer,
+    )
+
     loop = AgentLoop(
         provider=provider,
         tools=tools,
         renderer=renderer,
         prompt_composer=prompt_composer,
         permission_engine=permission_engine,
+        compactor=compactor,
     )
 
     try:

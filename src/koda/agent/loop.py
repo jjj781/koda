@@ -1,6 +1,7 @@
 """Agent 循环——反复调用 LLM 直到返回纯文本。"""
 import asyncio
 import re
+from koda.agent.compactor import Compactor
 from koda.llm.types import Message, ToolResult
 from koda.permissions.engine import PermissionMode
 from koda.prompts.composer import PromptComposer, SessionContext
@@ -12,21 +13,23 @@ class AgentLoop:
     MAX_RETRIES = 3
     BASE_DELAY = 1.0
 
-    def __init__(self, provider, tools, renderer, prompt_composer: PromptComposer | None = None, permission_engine=None):
+    def __init__(self, provider, tools, renderer, prompt_composer: PromptComposer | None = None, permission_engine=None, compactor: Compactor | None = None):
         self.provider = provider
         self.tools = tools
         self.renderer = renderer
         self.prompt_composer = prompt_composer or load_default_prompts()
         self.permission_engine = permission_engine
+        self.compactor = compactor
         self.messages: list[Message] = []
 
     async def run(self, user_input: str) -> str:
         system_msg = self._compose_system_msg(user_input)
         self.messages = self._ensure_system_message(self.messages, system_msg)
         self.messages.append(Message(role="user", content=user_input))
+        schemas = self.tools.get_schemas() if self.tools else []
+        await self._maybe_compact(schemas)
         self._truncate_history()
         while True:
-            schemas = self.tools.get_schemas() if self.tools else []
             response = await self._chat_with_retry(schemas)
             if response is None:
                 return "错误：LLM 多次调用失败，请检查网络连接或 API key。"
@@ -50,6 +53,7 @@ class AgentLoop:
                 self.permission_engine.set_plan(plan_steps)
                 self._switch_to_execution_prompt()
                 self.messages.append(Message(role="user", content="Plan 已批准，请按 Plan 执行。"))
+                await self._maybe_compact(schemas)
                 self._truncate_history()
                 continue
 
@@ -63,7 +67,13 @@ class AgentLoop:
                 tool_results.append(await self._execute_tool(tc))
 
             self.messages.append(Message(role="tool_result", tool_results=tool_results))
+            await self._maybe_compact(schemas)
             self._truncate_history()
+
+    async def _maybe_compact(self, schemas: list[dict]) -> None:
+        """调用 Compactor 压缩历史（如果已注入）。"""
+        if self.compactor is not None:
+            await self.compactor.maybe_compress(self.messages, schemas)
 
     def _compose_system_msg(self, user_input: str) -> Message:
         # Plan mode 等待 Plan 时，用能命中 plan task prompt 的输入进行路由
