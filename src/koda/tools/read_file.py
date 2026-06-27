@@ -1,6 +1,7 @@
 """读文件工具。"""
 import locale
 from pathlib import Path
+from typing import Callable
 from koda.tools.base import Tool
 
 MAX_FILE_SIZE = 1024 * 1024  # 1MB
@@ -26,9 +27,15 @@ class ReadFileTool(Tool):
         "required": ["path"],
     }
 
+    def __init__(self, cwd_provider: Callable[[], Path] | None = None) -> None:
+        self._cwd_provider = cwd_provider
+
     async def execute(self, path: str) -> str:
         try:
             p = Path(path)
+            if not p.is_absolute() and self._cwd_provider is not None:
+                p = self._cwd_provider() / p
+            p = p.resolve()
             if not p.exists():
                 return f"读取文件出错: 文件不存在: {path}"
             if p.stat().st_size > MAX_FILE_SIZE:

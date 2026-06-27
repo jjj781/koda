@@ -25,10 +25,15 @@ from koda.tools.write_file import WriteFileTool
 from koda.tools.execute import ExecuteTool
 from koda.tools.search import SearchTool
 from koda.tools.spawn_agent import SpawnAgentTool
+from koda.tools.worktree import WorktreeTool
+from koda.worktree import WorktreeManager
 from koda.tui.renderer import RichRenderer
 
 from koda.prompts.loader import load_default_prompts
-from koda.commands import CommandRegistry, ModeCommand, HelpCommand, McpCommand, SkillCommand
+from koda.commands import (
+    CommandRegistry, ModeCommand, HelpCommand, McpCommand, SkillCommand,
+    WorktreeCommand, AgentsCommand,
+)
 from koda.skills.registry import SkillRegistry
 from koda.tools.read_skill import ReadSkillTool
 
@@ -66,6 +71,7 @@ def create_permission_engine(
     config: dict, interactive: bool,
     auto_approve_tools: set[str] | None = None,
     readonly_tool_judge=None,
+    sandbox_roots_provider=None,
 ) -> tuple:
     """根据配置构造 PermissionEngine，返回 (engine, error_message)。"""
     policy_path = Path(config["policy_file"])
@@ -100,23 +106,30 @@ def create_permission_engine(
         blacklist_tools=policy.blacklist_tools,
         auto_approve_tools=auto_approve_tools,
         readonly_tool_judge=readonly_tool_judge,
+        sandbox_roots_provider=sandbox_roots_provider,
     )
     return engine, ""
 
 
 def create_tools(provider, permission_engine=None, readonly_judge=None,
-                 skill_index_text: str = "") -> ToolRegistry:
+                 skill_index_text: str = "",
+                 worktree_manager: WorktreeManager | None = None,
+                 agent_registry=None) -> ToolRegistry:
     """构造工具注册表。"""
+    cwd_provider = (lambda: worktree_manager.active_path) if worktree_manager else None
     tools = ToolRegistry()
-    tools.register(ReadFileTool())
-    tools.register(WriteFileTool())
-    tools.register(ExecuteTool())
+    tools.register(ReadFileTool(cwd_provider=cwd_provider))
+    tools.register(WriteFileTool(cwd_provider=cwd_provider))
+    tools.register(ExecuteTool(cwd_provider=cwd_provider))
     tools.register(SearchTool())
+    if worktree_manager:
+        tools.register(WorktreeTool(worktree_manager))
     tools.register(SpawnAgentTool(
         provider=provider, tools=tools,
         permission_engine=permission_engine,
         readonly_judge=readonly_judge,
         skill_index_text=skill_index_text,
+        agent_registry=agent_registry,
     ))
     return tools
 
@@ -161,10 +174,27 @@ async def _async_main(args) -> None:
     skill_registry.scan(Path.cwd(), Path.home())
     skill_index_text = skill_registry.skill_index_text
 
+    # --- Agent 角色扫描 ---
+    from koda.agents.registry import AgentRegistry
+    agent_registry = AgentRegistry()
+    agent_registry.scan(Path.cwd(), Path.home())
+
+    # --- WorktreeManager 构造（create_tools 之前） ---
+    sandbox_root = detect_sandbox_root(
+        env_override=config["sandbox_root"] or ""
+    )
+    worktree_manager = WorktreeManager(
+        repo_root=sandbox_root, startup_cwd=Path.cwd(),
+    )
+
     # --- MCP bootstrap ---
     mcp_cfg = load_mcp_config(Path.cwd(), Path.home())
     mcp_registry = MCPRegistry(mcp_cfg)
-    tools = create_tools(provider, skill_index_text=skill_index_text)
+    tools = create_tools(
+        provider, skill_index_text=skill_index_text,
+        worktree_manager=worktree_manager,
+        agent_registry=agent_registry,
+    )
 
     if mcp_registry._sessions:
         # 异步发现 MCP 工具/资源/提示词
@@ -192,6 +222,7 @@ async def _async_main(args) -> None:
         config, interactive,
         auto_approve_tools=auto_approve,
         readonly_tool_judge=readonly_judge,
+        sandbox_roots_provider=worktree_manager.current_sandbox_roots,
     )
     if permission_engine is None:
         print(f"错误：{err}", file=sys.stderr)
@@ -206,7 +237,11 @@ async def _async_main(args) -> None:
     if not skill_registry.is_empty:
         tools.register(ReadSkillTool(skill_registry))
 
-    prompt_composer = load_default_prompts(skill_index_text=skill_index_text)
+    agent_index_text = agent_registry.agent_index_text
+    prompt_composer = load_default_prompts(
+        skill_index_text=skill_index_text,
+        agent_index_text=agent_index_text,
+    )
 
     # 构造上下文压缩器（Compactor），仅主 Agent 注入
     token_counter = TokenCounter()
@@ -232,6 +267,8 @@ async def _async_main(args) -> None:
     commands.register(ModeCommand(permission_engine, interactive))
     commands.register(McpCommand(mcp_registry))
     commands.register(SkillCommand(skill_registry))
+    commands.register(AgentsCommand(agent_registry))
+    commands.register(WorktreeCommand(worktree_manager))
     commands.register(HelpCommand(commands))
 
     try:

@@ -101,6 +101,68 @@ class McpCommand(Command):
         return CommandResult(action="inject", text=flat_text)
 
 
+class WorktreeCommand(Command):
+    name = "worktree"
+    description = "Git worktree 管理（无参=list；add/goto/remove <path>）"
+
+    def __init__(self, worktree_manager) -> None:
+        self._mgr = worktree_manager
+
+    async def execute(self, args: str) -> CommandResult:
+        if not args.strip():
+            print(await self._mgr.list())
+            return CommandResult(action="handled")
+
+        tokens = args.strip().split()
+        sub = tokens[0]
+        rest = tokens[1:]
+
+        if sub == "list":
+            print(await self._mgr.list())
+            return CommandResult(action="handled")
+
+        if sub == "add":
+            path, branch = self._parse_add_args(rest)
+            if not path:
+                print("用法: /worktree add <path> [--branch <name>]")
+                return CommandResult(action="handled")
+            print(await self._mgr.add(path, branch=branch))
+            return CommandResult(action="handled")
+
+        if sub == "goto":
+            if not rest:
+                print("用法: /worktree goto <path>")
+                return CommandResult(action="handled")
+            print(await self._mgr.goto(rest[0]))
+            return CommandResult(action="handled")
+
+        if sub == "remove":
+            if not rest:
+                print("用法: /worktree remove <path>")
+                return CommandResult(action="handled")
+            print(await self._mgr.remove(rest[0]))
+            return CommandResult(action="handled")
+
+        print(f"错误：未知子命令 '{sub}'。可用: list / add / goto / remove")
+        return CommandResult(action="handled")
+
+    @staticmethod
+    def _parse_add_args(tokens: list[str]) -> tuple[str | None, str | None]:
+        """解析 add 子命令参数：第一参 path，可选 --branch <name>。"""
+        if not tokens:
+            return None, None
+        path = tokens[0]
+        branch = None
+        i = 1
+        while i < len(tokens):
+            if tokens[i] == "--branch" and i + 1 < len(tokens):
+                branch = tokens[i + 1]
+                i += 2
+            else:
+                i += 1
+        return path, branch
+
+
 class SkillCommand(Command):
     name = "skill"
     description = "列出/读取 skill"
@@ -136,4 +198,25 @@ class SkillCommand(Command):
             print(f"错误：读取 skill '{name}' 失败: {e}")
             return CommandResult(action="handled")
         return CommandResult(action="inject", text=body)
+
+
+class AgentsCommand(Command):
+    name = "agents"
+    description = "列出可用 Agent 角色"
+
+    def __init__(self, agent_registry) -> None:
+        """agent_registry: koda.agents.registry.AgentRegistry 实例。"""
+        self._registry = agent_registry
+
+    async def execute(self, args: str) -> CommandResult:
+        if self._registry.is_empty:
+            print("暂无可用 Agent 角色。")
+            return CommandResult(action="handled")
+        print("可用 Agent 角色：")
+        for name in self._registry.names:
+            desc = self._registry.get_description(name)
+            desc_str = f" — {desc}" if desc else ""
+            print(f"  @{name}{desc_str}")
+        print("\n用法：在 spawn_agent 的 task 中使用 @<role>: 前缀指派角色。")
+        return CommandResult(action="handled")
 

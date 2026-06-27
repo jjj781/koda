@@ -1,6 +1,8 @@
 """Shell 命令执行工具。"""
 import asyncio
 import locale
+from pathlib import Path
+from typing import Callable
 from koda.tools.base import Tool
 
 EXECUTE_TIMEOUT = 60  # 秒
@@ -28,12 +30,17 @@ class ExecuteTool(Tool):
         "required": ["cmd"],
     }
 
+    def __init__(self, cwd_provider: Callable[[], Path] | None = None) -> None:
+        self._cwd_provider = cwd_provider
+
     async def execute(self, cmd: str) -> str:
         try:
+            cwd = self._cwd_provider() if self._cwd_provider else None
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=str(cwd) if cwd else None,
             )
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(), timeout=EXECUTE_TIMEOUT

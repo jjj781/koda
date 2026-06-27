@@ -80,6 +80,7 @@ class PermissionEngine:
         confirm_callback: ConfirmCallback | None = None,
         auto_approve_tools: set[str] | None = None,
         readonly_tool_judge: Callable[[str], bool] | None = None,
+        sandbox_roots_provider: Callable[[], list[Path]] | None = None,
     ):
         self.mode = mode
         self.sandbox_root = sandbox_root.resolve()
@@ -91,6 +92,7 @@ class PermissionEngine:
         self._plan: list[tuple[str, str]] | None = None
         self._auto_approve = auto_approve_tools or set()
         self._readonly_judge = readonly_tool_judge
+        self._sandbox_roots_provider = sandbox_roots_provider
 
     # ------------------------------------------------------------------
     # Public API
@@ -115,6 +117,7 @@ class PermissionEngine:
             confirm_callback=self._confirm_callback,
             auto_approve_tools=self._auto_approve,
             readonly_tool_judge=self._readonly_judge,
+            sandbox_roots_provider=self._sandbox_roots_provider,
         )
 
     def switch_mode(self, mode: PermissionMode) -> None:
@@ -245,6 +248,13 @@ class PermissionEngine:
         if tool_name == "read_skill":
             return Decision.ALLOW, ""
 
+        # worktree: list 只读放行；add/goto/remove 需确认
+        if tool_name == "worktree":
+            action = args.get("action", "list")
+            if action == "list":
+                return Decision.ALLOW, ""
+            return Decision.CONFIRM, "Ask 模式下 worktree 修改操作需确认"
+
         # 内置只读工具到此已 ALLOW；未知名/外部工具需确认
         if tool_name in ("read_file", "search", "write_file", "execute", "spawn_agent", "read_resource"):
             return Decision.ALLOW, ""
@@ -260,6 +270,13 @@ class PermissionEngine:
         # read_skill 读预扫描注册表数据，name 非文件路径，不走沙箱判定
         if tool_name == "read_skill":
             return Decision.ALLOW, ""
+
+        # worktree: list/add/goto 在 accept-edits 自动放行；remove 需确认
+        if tool_name == "worktree":
+            action = args.get("action", "list")
+            if action in ("list", "add", "goto"):
+                return Decision.ALLOW, ""
+            return Decision.CONFIRM, "删除 worktree 需要确认"
 
         if tool_name in ("read_file", "search", "read_resource"):
             path = args.get("path", args.get("uri", "."))
@@ -312,6 +329,10 @@ class PermissionEngine:
             return ""
         if tool_name == "read_resource":
             return args.get("uri", "")
+        if tool_name == "worktree":
+            action = args.get("action", "list")
+            path = args.get("path", "")
+            return f"{action}:{path}" if path else action
         # 未知工具（含 MCP 外部工具）：返回参数 JSON 文本，供 Plan mode 匹配
         return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
@@ -320,11 +341,14 @@ class PermissionEngine:
             path = Path(path_str).expanduser().resolve()
         except (RuntimeError, OSError):
             return False
-        try:
-            path.relative_to(self.sandbox_root)
-            return True
-        except ValueError:
-            return False
+        roots = self._sandbox_roots_provider() if self._sandbox_roots_provider else [self.sandbox_root]
+        for root in roots:
+            try:
+                path.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
 
     def _matches_blacklist(self, tool_name: str, target: str) -> str | None:
         if tool_name == "execute":
@@ -390,6 +414,7 @@ def build_engine(
     blacklist_tools: list[str] | None = None,
     auto_approve_tools: set[str] | None = None,
     readonly_tool_judge: Callable[[str], bool] | None = None,
+    sandbox_roots_provider: Callable[[], list[Path]] | None = None,
 ) -> PermissionEngine:
     """从原始配置构造 PermissionEngine。"""
     if isinstance(mode, str):
@@ -408,4 +433,5 @@ def build_engine(
         confirm_callback=confirm_callback,
         auto_approve_tools=auto_approve_tools,
         readonly_tool_judge=readonly_tool_judge,
+        sandbox_roots_provider=sandbox_roots_provider,
     )

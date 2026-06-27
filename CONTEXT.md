@@ -10,6 +10,8 @@ Koda 是一个命令行 AI Coding Agent。本上下文定义它在执行工具�
 
 随着 Skill 技能包系统引入，本上下文还覆盖 Koda 如何让 LLM 在不预先塞满 system prompt 的前提下，按需获取"专家怎么做某类工作"的固化指令——skill 清单始终在场、正文按需拉取。Skill 与 MCP server（外部能力来源）、Prompt（内部提示词模板）三者各自独立、刻意分叉，是 Koda 的第三套能力来源。
 
+随着 Worktree 编排能力引入，本上下文还覆盖 Koda 如何让 Agent 与用户在不分裂主工作目录的前提下，按 Git worktree 隔离出多条独立分支+工作目录并行推进——创建、列举、切换"站在哪里"、删除。它直接复用 Git 原生 `git worktree`，不在 Koda 内部模拟版本控制；切换通过维护一个会话状态的"活跃 worktree"作为基准 cwd，而不 `os.chdir` 改进程目录。
+
 ## Language
 
 **Permission mode（权限模式）**：
@@ -194,6 +196,35 @@ Koda 有三套刻意分叉的"能力来源"，各自独立、接入路径不同�
 三者同名相近却不同物。skill 不注册进 `PromptRegistry`（不走 render）、不注册进 `ToolRegistry` 当 callable（read_skill 是拉取入口、skill 本身不是工具）、不进 MCP 体系（不是外部进程）。这一分叉延续 Koda 已有的"同名不同物"术语传统（Prompt vs MCP Prompt template、Compaction vs Context、Slash command vs command trigger）。详见 ADR 0004。
 _Flagged ambiguity_: "能力/feature"一词在 Koda 里至少指这三套来源之一，必须根据上下文区分；"skill" 也不等于"插件/扩展"，后者暗示可执行代码、skill 是静态指令。
 
+## Worktree 编排
+
+**Worktree（工作树）**：
+一个 Git 仓库的附加签出目录，共享同一 `.git` 但有独立的工作文件与可绑定的独立分支。Koda 直接复用 Git 原生 `git worktree`，不在内部模拟版本控制——Koda 是 worktree 的**编排者**（创建/列举/切换/删除），不是版本控制实现。当本上下文单说"worktree"时，默认指这一类。
+_Avoid_: 把它和"子 Agent"（独立上下文的 Agent 循环）混为一谈——两者正交：子 Agent 可跑在任意 worktree 里，worktree 可无子 Agent 独立存在。
+
+**Worktree tool（worktree 工具）**：
+Koda 内置工具（对齐 `spawn_agent` 的 Tool 形态），暴露四个动作：`add`（创建）、`list`（列举）、`goto`（切换活跃 worktree）、`remove`（删除）。由 LLM 在干活时自主调用、用于把子任务隔离到独立分支+工作目录。与 `/worktree` Slash command 并存——前者 LLM 用、后者用户手动用，对齐 `read_skill`+`/skill` 的范式。`/worktree` 采**子命令式**（无参=list；`/worktree add <path> [--branch b]`；`/worktree goto <path>`；`/worktree remove <path>`），不走 `/mcp` 的 key=val、也不靠形态隐式推断动作——四个动作无歧义。`goto`/`remove`/`add` 的 `<path>` **以路径标识**（与 Worktree root 一致，不用 git worktree 名称），相对路径**以 koda 启动 cwd 为基准**、不以当前活跃 worktree——避免"goto 后基准被改"的顺序依赖陷阱。工具描述里**点破 git worktree 的语义**："worktree 共享 `.git`、各自分支，`execute` 跑 git 提交落在该 worktree 绑定的分支、主 worktree 看不到工作文件变化"——是 LLM 正确使用 worktree 的前提。
+
+**Worktree permissions（worktree 权限谱）**：
+四个动作在既有四车道权限体系（`PermissionEngine` + Sandbox + Blacklist + HITL）下的分类：`list` 纯读、accept-edits/plan 下自动放行（仅 Ask 确认）；`add`/`goto` 属编排常规动作、不覆盖现存文件，accept-edits 下自动放行（与"写入边界外需确认"按 worktree add 越界为正常用法的例外处理）；`remove` 删目录、属破坏性动作，accept-edits 下仍走 HITL。Plan mode 下破坏性动作（`remove`）按 Plan step 批准后执行、Bypass 全放行只记日志、Ask 全确认。该谱必须在 `PermissionEngine` 里显式登记 `worktree`/`worktree_remove` 工具名（对齐 MCP 集成时的"外部工具权限缺口"——机械硬编码只认内置工具名、未知名默认 ALLOW——worktree 工具新内置，不作登记即漏）。
+_Flagged ambiguity_: `add` 在仓库外创建越界、却 accept-edits 自动放行——表面违背"越界写需确认"，实为 worktree 越界创建的正常用法、由 Sandbox expansion 替换式收口其后续写入。读代码者会困惑，详记于 ADR。
+
+**Active worktree（活跃 worktree）**：
+一个会话状态字段：当前 Agent "站在哪里"。后续 `read_file`/`write_file`/`execute` 等文件类工具**以它为基准 cwd**拼路径。它是**软状态**——不调 `os.chdir` 改 koda 进程自己的当前目录，只被工具派发层读取。`goto` 动作即设置该字段。初始值为 koda 启动时的工作目录（即主 worktree）。**作用域服务主 Agent**：全 koda 进程一份活跃状态供主 Agent 用；并行子 Agent 默认继承它，但 `spawn_agent` 透传可选 `cwd` 的子 Agent 脱离活跃状态、各自绑 cwd 干活（每子 Agent 一套绑 cwd 的工具实例），从而支持多 worktree 并行隔离、避免并发 `goto` 互相覆盖。
+_Avoid_: 把它和"Sandbox 根"混为一谈——Sandbox 根是文件操作的安全边界，活跃 worktree 是工具的基准 cwd；两者职责不同、且都可在运行期变化。
+
+**Worktree root（worktree 根）**：
+一个 worktree 在磁盘上的工作目录路径。`add` 时由参数指定、`goto` 时成为活跃 worktree、`remove` 时被销毁。`add` 允许建在仓库外（git worktree 惯例），但删除任一 worktree 不会动其他 worktree 的文件。
+
+**Sandbox expansion（Sandbox 边界扩张，替换式）**：
+引入 worktree 后 Sandbox 根从"启动期一次算定的静态边界"变为**会话内可变的替换式边界**：`goto` 某个 worktree 后，该 worktree 的 Worktree root 成为当前 Sandbox 根，原仓库根（主 worktree）**永远保留在允许集内**。边界是**替换式**——只有"当前活跃 worktree 根 + 原仓库根"构成当前 Sandbox 根集，离开一个 worktree 即收回其根、不再常驻（goto 过/创建过都不累加，只跟当前活跃者走）。这与 git worktree 允许仓库外创建的用法相容：活跃 worktree 内的写文件操作不再因"落在原仓库根外"而被判越界。
+_Flagged ambiguity_: Sandbox 从此是"可变、替换式收敛"的概念，与原静态语义不同——读 `sandbox.py` 的人会疑惑为何 goto 能动边界，详记于 ADR。
+
+**Worktree remove guard（活跃 worktree 删除守卫）**：
+`remove` 的目标若恰好是当前活跃 worktree，**直接拒绝并提示"先 goto 别处"**——避免隐式搬动 Agent 位置，删除动作的因果由 LLM/用户显式承担。git 原生本就要求删当前所在 worktree 前先离开它，此守卫是对该约束的强化体现。
+
+_Flagged ambiguity_: 引入 worktree 后，Koda 已有"子 Agent"（`spawn_agent`，独立上下文的并行 Agent 循环）概念与新"worktree"（独立工作目录）概念**正交但易混**。判据：子 Agent 切上下文、worktree 切工作目录；二者可叠加——子 Agent 可跑在某 worktree 里。本次通过给 `spawn_agent` 加可选 `cwd` 透传**支持并行隔离**：带 cwd 的并行子 Agent 各自一套绑 cwd 的工具实例、不读会话级活跃状态，从而多 worktree 并行不互相覆盖；不传 cwd 的子 Agent 仍默认继承活跃 worktree。详见 ADR 0006。
+
 ## Example dialogue
 
 > 开发者：Koda 现在运行在 Plan mode，它想执行一条不在已批准计划里的 `execute` 命令，会怎么样？
@@ -267,3 +298,31 @@ _Flagged ambiguity_: "能力/feature"一词在 Koda 里至少指这三套来源�
 > 开发者：那 skill 跟 MCP server 不都是"给 LLM 加能力"吗？为什么不让 skill 也走 MCP？
 >
 > 领域专家：因为它们是两种东西。MCP server 是运行期动态发现的外部进程、暴露 callable 工具、走懒连接、`mcp__server__tool` 命名。skill 是静态本地 markdown 指令包、不是 callable、不走进程通信、`read_skill` 是拉取入口而非 skill 本身。把 skill 塞进 MCP 等于让一个"读文本文件"的需求背一整套 JSON-RPC 子进程协议，过度且错配。三套来源刻意分叉，详见 ADR 0004。
+>
+> 开发者：我想让 Koda 在一个分支上改、同时另一分支上跑测试，不用切来切去污染主工作目录。给它加 worktree 行吗？
+>
+> 领域专家：行，但 Koda 不自己实现版本控制——它直接调 git 原生 `git worktree`、只做编排：add/list/goto/remove 四个动作。LLM 自主调 Worktree tool，或你在 REPL 里 `/worktree add ../koda-test` 手动建。两者操作同一份 WorktreeManager 状态、对齐 `read_skill`+`/skill` 的范式。
+>
+> 开发者：add 建在仓库外面了，可 Sandbox 根不就是 Git 仓库根吗？那 worktree 里的文件操作不就被判越界？
+>
+> 领域专家：这正是引入 worktree 要解决的核心。goto 进那个仓库外 worktree 后，它的根 + 永远保留的原仓库根构成了当前 Sandbox 根集——这是替换式，离开那个 worktree 即收回、只跟当前活跃者走。所以 worktree 内写文件不再算越界，git worktree 越界创建的正常用法得以保留。代价是 Sandbox 从启动期一次算定的静态边界变成了会话内可变边界，所以单独写了一条 ADR。
+>
+> 开发者：我要把当前正站着的 worktree 删掉呢？
+>
+> 领域专家：会被拒绝、提示你先 goto 别处。remove 删目录是破坏性动作、accept-edits 下本来就要 HITL 确认；删到恰好是当前活跃的那个，更直接拒绝——避免偷偷把 Agent 的位置搬走。git 原生本来也要求删当前 worktree 前先离开它，这条守卫只是强化了这个约束。
+>
+> 开发者：我 spawn 了三个子 Agent 并行干，想一个落 worktree A、一个落 B、一个落 C，互不踩。能行吗？
+>
+> 领域专家：能——靠 `spawn_agent` 加的可选 `cwd` 参数。带 cwd 的并行子 Agent 在构造期各拿一套绑了该 cwd 的 `read_file`/`write_file`/`execute`、不读会话级活跃状态，三个子 Agent 各跑各的 worktree、互不 `goto` 覆盖。不传 cwd 的子 Agent 仍默认继承活跃 worktree。隔离是显式选项——你不传 cwd 就跟以前一样、传了才隔离。代价是 spawn_agent schema 改了、要为带 cwd 的子 Agent 各造一套工具实例，所以专门写了 ADR 0006。活跃 worktree 这个会话状态本身仍只服务主 Agent、子 Agent 只是默认继承它。
+>
+> 开发者：在 worktree A 里 execute 跑了 git commit，为什么主 worktree 看不到我改的文件？
+>
+> 领域专家：因为 worktree 共享 `.git`、各自分支。A 绑定的是分支 X，提交落到 X 的历史里；主 worktree 在分支 Y 上、工作文件自然没有你那套改动。这是 git worktree 的正常行为、不是 bug——所以 Worktree tool 的描述里把这条语义点破了，是 LLM 正确用 worktree 的前提。
+>
+> 开发者：我在 REPL 敲 `/worktree`，怎么增删切？
+>
+> 领域专家：子命令式——`/worktree` 啥也不带就列清单；`/worktree add ../koda-test --branch feat-x` 建一个绑定 feat-x 的 worktree；`/worktree goto ../koda-test` 切过去；`/worktree remove ../koda-test` 删。不走 `/mcp` 那套 key=val，也不靠路径形态隐式猜动作——四个动作各自一个子命令、无歧义。
+>
+> 开发者：`../koda-test` 是相对谁？
+>
+> 领域专家：相对 koda 启动时的 cwd，不是相对你当前站的活跃 worktree。这样刻意——若基准是活跃 worktree，你 goto 一次之后再 goto 的 `../` 就从新位置算、顺序一换结果不同、容易乱。固定成启动 cwd，绝对路径也不受影响，行为可预测。
