@@ -49,6 +49,11 @@ class AgentLoop:
                     continue
                 approved = await self._request_plan_approval(response.content or "")
                 if not approved:
+                    #　拒绝批准后必须退出 PLAN 模式，否则 waiting_for_plan() 持续为 True，
+                    #　下一轮 REPL 会因 _in_plan_mode_awaiting_plan() 把 routing_input 强制锁为 "/plan"，
+                    #　导致后续任何输入都路由到 PLAN_PROMPT，提示词永远停留在 plan。
+                    self.permission_engine.switch_mode(PermissionMode.ACCEPT_EDITS)
+                    self._switch_to_execution_prompt()
                     return "Plan 未获批准，操作已取消。"
                 self.permission_engine.set_plan(plan_steps)
                 self._switch_to_execution_prompt()
