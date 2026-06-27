@@ -8,7 +8,7 @@ from koda.permissions.engine import PermissionMode
 from koda.tools.base import ToolRegistry
 
 
-_READ_ONLY_TOOLS = {"read_file", "write_file", "search"}
+_READ_ONLY_TOOLS = {"read_file", "write_file", "search", "read_skill"}
 
 
 def _is_readonly_tool(tool, judge=None) -> bool:
@@ -54,20 +54,26 @@ async def run_sub_agent(
     allowed_tools: list[str] | None = None,
     permission_engine=None,
     readonly_judge=None,
+    skill_index_text: str = "",
 ) -> str:
     """创建独立的 Agent 循环并运行到完成。
 
     - tools：父 ToolRegistry，内部按 allowed_tools 过滤为子集。
     - renderer：建议传 None（静默），避免与主 Agent 输出交错。
     - permission_engine：父引擎的副本，继承模式/沙箱/黑名单。
+    - skill_index_text：skill 清单文本，传给子 Agent 的 composer。
     """
+    from koda.prompts.loader import load_default_prompts
+
     mode = permission_engine.mode if permission_engine else PermissionMode.ACCEPT_EDITS
     sub_tools = _make_sub_tools(tools, allowed_tools, mode, readonly_judge=readonly_judge)
     sub_engine = permission_engine.copy() if permission_engine else None
+    sub_composer = load_default_prompts(skill_index_text=skill_index_text)
     sub_loop = AgentLoop(
         provider=provider,
         tools=sub_tools,
         renderer=renderer,
         permission_engine=sub_engine,
+        prompt_composer=sub_composer,
     )
     return await sub_loop.run(task)

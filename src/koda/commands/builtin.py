@@ -100,3 +100,40 @@ class McpCommand(Command):
         )
         return CommandResult(action="inject", text=flat_text)
 
+
+class SkillCommand(Command):
+    name = "skill"
+    description = "列出/读取 skill"
+
+    def __init__(self, skill_registry) -> None:
+        """skill_registry: koda.skills.registry.SkillRegistry 实例。"""
+        self._registry = skill_registry
+
+    async def execute(self, args: str) -> CommandResult:
+        if not args:
+            return self._list_skills()
+        return await self._read_skill(args.strip())
+
+    def _list_skills(self) -> CommandResult:
+        if self._registry.is_empty:
+            print("暂无可用 skill。")
+            return CommandResult(action="handled")
+        print("可用 skill：")
+        for name in self._registry.names:
+            desc = self._registry.get_description(name)
+            desc_str = f" — {desc}" if desc else ""
+            print(f"  /{name}{desc_str}")
+        return CommandResult(action="handled")
+
+    async def _read_skill(self, name: str) -> CommandResult:
+        p = self._registry.get_path(name)
+        if p is None:
+            print(f"错误：未找到 skill '{name}'。")
+            return CommandResult(action="handled")
+        try:
+            body = p.read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"错误：读取 skill '{name}' 失败: {e}")
+            return CommandResult(action="handled")
+        return CommandResult(action="inject", text=body)
+

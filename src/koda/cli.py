@@ -28,7 +28,9 @@ from koda.tools.spawn_agent import SpawnAgentTool
 from koda.tui.renderer import RichRenderer
 
 from koda.prompts.loader import load_default_prompts
-from koda.commands import CommandRegistry, ModeCommand, HelpCommand, McpCommand
+from koda.commands import CommandRegistry, ModeCommand, HelpCommand, McpCommand, SkillCommand
+from koda.skills.registry import SkillRegistry
+from koda.tools.read_skill import ReadSkillTool
 
 VERSION = "0.1.0"
 
@@ -102,7 +104,8 @@ def create_permission_engine(
     return engine, ""
 
 
-def create_tools(provider, permission_engine=None, readonly_judge=None) -> ToolRegistry:
+def create_tools(provider, permission_engine=None, readonly_judge=None,
+                 skill_index_text: str = "") -> ToolRegistry:
     """构造工具注册表。"""
     tools = ToolRegistry()
     tools.register(ReadFileTool())
@@ -113,6 +116,7 @@ def create_tools(provider, permission_engine=None, readonly_judge=None) -> ToolR
         provider=provider, tools=tools,
         permission_engine=permission_engine,
         readonly_judge=readonly_judge,
+        skill_index_text=skill_index_text,
     ))
     return tools
 
@@ -152,10 +156,15 @@ async def _async_main(args) -> None:
     renderer = RichRenderer()
     interactive = sys.stdin.isatty()
 
+    # --- Skill 扫描（MCP 配置之后、create_tools 之前） ---
+    skill_registry = SkillRegistry()
+    skill_registry.scan(Path.cwd(), Path.home())
+    skill_index_text = skill_registry.skill_index_text
+
     # --- MCP bootstrap ---
     mcp_cfg = load_mcp_config(Path.cwd(), Path.home())
     mcp_registry = MCPRegistry(mcp_cfg)
-    tools = create_tools(provider)
+    tools = create_tools(provider, skill_index_text=skill_index_text)
 
     if mcp_registry._sessions:
         # 异步发现 MCP 工具/资源/提示词
@@ -193,7 +202,11 @@ async def _async_main(args) -> None:
     if spawn_tool is not None:
         spawn_tool._readonly_judge = readonly_judge
 
-    prompt_composer = load_default_prompts()
+    # --- Skill 注册（read_skill 工具 + /skill 命令） ---
+    if not skill_registry.is_empty:
+        tools.register(ReadSkillTool(skill_registry))
+
+    prompt_composer = load_default_prompts(skill_index_text=skill_index_text)
 
     # 构造上下文压缩器（Compactor），仅主 Agent 注入
     token_counter = TokenCounter()
@@ -218,6 +231,7 @@ async def _async_main(args) -> None:
     commands = CommandRegistry()
     commands.register(ModeCommand(permission_engine, interactive))
     commands.register(McpCommand(mcp_registry))
+    commands.register(SkillCommand(skill_registry))
     commands.register(HelpCommand(commands))
 
     try:

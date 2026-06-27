@@ -52,6 +52,43 @@ async def test_run_sub_agent_走完工具循环():
     assert provider.calls == 2  # 第一轮 tool_call，第二轮纯文本
 
 
+class SystemCapturingProvider:
+    """捕获第一条 system 消息内容的 provider。"""
+    def __init__(self):
+        self.system_content: str | None = None
+
+    async def chat(self, messages, tools):
+        if self.system_content is None and messages and messages[0].role == "system":
+            self.system_content = messages[0].content
+        return Message(role="assistant", content="done")
+
+
+async def test_run_sub_agent_传递_skill_index_text():
+    """run_sub_agent 把 skill_index_text 传给子 Agent 的 composer。"""
+    provider = SystemCapturingProvider()
+    tools = _registry_with_echo()
+    skill_text = "- demo: 示例 skill 描述"
+
+    await run_sub_agent(
+        "测试任务", provider, tools, renderer=None,
+        skill_index_text=skill_text,
+    )
+
+    assert provider.system_content is not None
+    assert "- demo: 示例 skill 描述" in provider.system_content
+
+
+async def test_run_sub_agent_无_skill_index_text():
+    """不传 skill_index_text 时，system 不含 skill 内容。"""
+    provider = SystemCapturingProvider()
+    tools = _registry_with_echo()
+
+    await run_sub_agent("测试任务", provider, tools, renderer=None)
+
+    assert provider.system_content is not None
+    assert "read_skill" not in provider.system_content
+
+
 def test_make_sub_tools_默认排除_spawn_agent():
     """即便父注册表含 spawn_agent，子工具集也应排除它（防递归）。"""
     class FakeSpawn:

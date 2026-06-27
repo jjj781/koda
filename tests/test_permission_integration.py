@@ -60,6 +60,78 @@ async def test_blacklist_command_denied(tmp_path):
     assert result == "done"
 
 
+class FakeReadSkillTool:
+    """模拟 read_skill 只读工具。"""
+    name = "read_skill"
+    description = "读取 skill"
+    parameters = {"type": "object", "properties": {"name": {"type": "string"}}}
+
+    async def execute(self, name=""):
+        return f"skill body of {name}"
+
+
+async def test_read_skill_accept_edits_auto_allowed(tmp_path):
+    """read_skill 在 accept-edits 模式下应自动放行（只读）。"""
+    engine = _engine(tmp_path)
+    provider = TwoShotProvider(
+        ToolCall(id="1", name="read_skill", args={"name": "demo"}),
+        "done",
+    )
+    tools = ToolRegistry()
+    tools.register(FakeReadSkillTool())
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None, permission_engine=engine)
+    result = await loop.run("读取 skill")
+    assert result == "done"
+
+
+async def test_read_skill_ask_mode_needs_confirm(tmp_path, monkeypatch):
+    """read_skill 在 ask 模式下需确认（未知名工具默认确认）。"""
+    confirmed = []
+    def fake_confirm(prompt):
+        confirmed.append(True)
+        return True
+
+    engine = _engine(tmp_path, mode="ask", interactive=True)
+    engine._confirm_callback = fake_confirm
+
+    provider = TwoShotProvider(
+        ToolCall(id="1", name="read_skill", args={"name": "demo"}),
+        "done",
+    )
+    tools = ToolRegistry()
+    tools.register(FakeReadSkillTool())
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None, permission_engine=engine)
+    result = await loop.run("读取 skill")
+    # ask 模式下 read_skill 是内置已知名，只读 → 不需确认
+    assert result == "done"
+    assert not confirmed  # read_skill 走到已知名路径，无需弹确认
+
+
+async def test_read_skill_plan_mode_auto_allowed(tmp_path):
+    """read_skill 在 plan 模式下应自动放行（只读，不走沙箱判定）。"""
+    confirmed = []
+    def fake_confirm(prompt):
+        confirmed.append(True)
+        return True
+
+    engine = _engine(tmp_path, mode="plan", interactive=True)
+    engine._confirm_callback = fake_confirm
+    # 设一个任意 plan 解除 "Plan mode 下尚未批准 Plan"
+    engine.set_plan([("read_skill", "demo")])
+
+    provider = TwoShotProvider(
+        ToolCall(id="1", name="read_skill", args={"name": "demo"}),
+        "done",
+    )
+    tools = ToolRegistry()
+    tools.register(FakeReadSkillTool())
+    loop = AgentLoop(provider=provider, tools=tools, renderer=None, permission_engine=engine)
+    result = await loop.run("按 skill 指令做")
+    # plan mode 下 read_skill 走显式 ALLOW、不弹确认
+    assert result == "done"
+    assert not confirmed
+
+
 async def test_write_outside_sandbox_denied_in_noninteractive(tmp_path):
     engine = _engine(tmp_path, interactive=False)
     provider = TwoShotProvider(

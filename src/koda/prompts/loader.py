@@ -1,4 +1,5 @@
 """加载默认提示词并构造 PromptComposer。"""
+from koda.prompts.base import SystemPrompt
 from koda.prompts.composer import PromptComposer
 from koda.prompts.defaults.system import DEFAULT_SYSTEM_PROMPT
 from koda.prompts.defaults.tasks import IMPLEMENT_PROMPT, PLAN_PROMPT
@@ -7,10 +8,26 @@ from koda.prompts.registry import PromptRegistry
 from koda.prompts.router import PromptRouter
 
 
-def load_default_prompts(default_task: str = "implement") -> PromptComposer:
-    """加载默认提示词，返回配置好的 PromptComposer。"""
+def load_default_prompts(default_task: str = "implement", skill_index_text: str = "") -> PromptComposer:
+    """加载默认提示词，返回配置好的 PromptComposer。
+
+    skill_index_text 非空时，拼进 system prompt content 末尾。
+    """
+    system_content = DEFAULT_SYSTEM_PROMPT.content
+    if skill_index_text:
+        system_content = system_content + "\n\n" + skill_index_text
+        system = SystemPrompt(
+            name=DEFAULT_SYSTEM_PROMPT.name,
+            content=system_content,
+            variables=DEFAULT_SYSTEM_PROMPT.variables,
+            tags=DEFAULT_SYSTEM_PROMPT.tags,
+            priority=DEFAULT_SYSTEM_PROMPT.priority,
+        )
+    else:
+        system = DEFAULT_SYSTEM_PROMPT
+
     registry = PromptRegistry()
-    registry.register(DEFAULT_SYSTEM_PROMPT)
+    registry.register(system)
     registry.register(IMPLEMENT_PROMPT)
     registry.register(PLAN_PROMPT)
     registry.register(EXECUTE_PROMPT)

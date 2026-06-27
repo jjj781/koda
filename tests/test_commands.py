@@ -1,9 +1,10 @@
 """Slash command 框架测试。"""
 import pytest
+from pathlib import Path
 
 from koda.commands.base import Command, CommandResult
 from koda.commands.registry import CommandRegistry
-from koda.commands.builtin import ModeCommand, HelpCommand, McpCommand
+from koda.commands.builtin import ModeCommand, HelpCommand, McpCommand, SkillCommand
 from koda.mcp import MCPConnectionError
 from koda.permissions import PermissionMode
 
@@ -294,3 +295,62 @@ async def test_mcp_call_prompt_connection_error_handled(capsys):
     out = capsys.readouterr().out
     assert result.action == "handled"
     assert "连接失败" in out
+
+
+# ---------------------------------------------------------------------------
+# SkillCommand 测试
+# ---------------------------------------------------------------------------
+
+def _make_skill_registry(tmp_path: Path, skills: dict[str, str] | None = None):
+    """在 tmp_path 里构造一个包含指定 skills 的 SkillRegistry。"""
+    from koda.skills.registry import SkillRegistry
+    if skills:
+        for name, desc in skills.items():
+            d = tmp_path / ".koda" / "skills" / name
+            d.mkdir(parents=True)
+            content = f"---\nname: {name}\ndescription: {desc}\n---\nbody of {name}\n"
+            (d / "SKILL.md").write_text(content, encoding="utf-8")
+    reg = SkillRegistry()
+    reg.scan(tmp_path, tmp_path)
+    return reg
+
+
+@pytest.mark.asyncio
+async def test_skill_no_args_no_skills_prints_empty(tmp_path: Path, capsys):
+    reg = _make_skill_registry(tmp_path)
+    cmd = SkillCommand(reg)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "暂无可用" in out
+
+
+@pytest.mark.asyncio
+async def test_skill_no_args_lists_skills(tmp_path: Path, capsys):
+    reg = _make_skill_registry(tmp_path, {"code-review": "怎么做代码评审"})
+    cmd = SkillCommand(reg)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "code-review" in out
+    assert "怎么做代码评审" in out
+
+
+@pytest.mark.asyncio
+async def test_skill_read_existing_returns_inject(tmp_path: Path):
+    reg = _make_skill_registry(tmp_path, {"demo": "示例描述"})
+    cmd = SkillCommand(reg)
+    result = await cmd.execute("demo")
+    assert result.action == "inject"
+    assert "body of demo" in result.text
+
+
+@pytest.mark.asyncio
+async def test_skill_read_unknown_prints_error(tmp_path: Path, capsys):
+    reg = _make_skill_registry(tmp_path)
+    cmd = SkillCommand(reg)
+    result = await cmd.execute("nonexistent")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "错误" in out
+    assert "nonexistent" in out

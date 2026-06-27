@@ -8,6 +8,8 @@ Koda 是一个命令行 AI Coding Agent。本上下文定义它在执行工具�
 
 随着 Slash 命令框架引入，本上下文还覆盖 Koda 如何把交互式 REPL 里以 `/` 开头的用户输入分作两类——由进程本地拦截执行的 **Slash command** 与由 prompt 路由匹配的 **command trigger**——以及二者如何靠命令名空间分隔、避免互相遮蔽。
 
+随着 Skill 技能包系统引入，本上下文还覆盖 Koda 如何让 LLM 在不预先塞满 system prompt 的前提下，按需获取"专家怎么做某类工作"的固化指令——skill 清单始终在场、正文按需拉取。Skill 与 MCP server（外部能力来源）、Prompt（内部提示词模板）三者各自独立、刻意分叉，是 Koda 的第三套能力来源。
+
 ## Language
 
 **Permission mode（权限模式）**：
@@ -151,6 +153,47 @@ _Avoid_: 配对（pair）——那只描述结构约束，没表达"压缩单元
 在 Koda 语境下 "Context" 至少三义：① **Model Context Protocol** 的 Context（MCP 协议名，外部能力来源）；② 提示词层的 `SessionContext`（拼提示词时所需的 tools + user_input 上下文）；③ 上下文压缩的 Context（对话历史所占的模型上下文窗口，见 Context window）。三者同名但不同物，必须根据上下文区分。新增压缩能力时刻意用 **Compaction** 系列命名（Compactor / Token budget / Compaction summary），回避用 "Context" 单独指代"消息历史管理"，以免与①②混淆。
 _Flagged ambiguity_: "context" 在 Koda 三个子系统中指代不同东西，是最易混淆的术语。
 
+## Skill 技能包
+
+**Skill（技能包）**：
+一个自包含的"专家怎么做某类工作"的固化指令包，形态是一个目录 `<name>/SKILL.md`。frontmatter 仅声明 `name` 与 `description`，正文是纯 markdown 指令、不做变量替换、不带辅助文件。它不是工具、不是 prompt 模板、不是 MCP 能力——而是 LLM 在判断"当前任务与某类工作相关"时**按需拉取**的方法论注入。与 **MCP server**（运行期动态发现的外部能力）、**Prompt**（PromptComposer 拼接的内部模板）三者各自独立、刻意分叉，是 Koda 的第三套能力来源。当本上下文单说"skill"时，默认指这一类。
+_Avoid_: 插件、扩展、plugin、extension——这些词暗示"可执行代码/动态加载"，而 skill 是静态 markdown 指令。
+
+**Progressive disclosure（渐进式披露）**：
+skill 系统的核心设计哲学：LLM 平时只看到所有 skill 的"名字 + 一句话描述"清单（始终在 system prompt 里、token 成本低），判断与当前任务相关时才调 `read_skill` 拉取完整正文注入上下文。它解决"专家指令很多但全塞 system 会撑爆窗口"的矛盾——与 Compaction（管窗口的主动压缩）理念呼应：都不一次性塞满、按需取舍。清单始终在场、正文按需拉取，是渐进披露的两半。
+
+**SKILL.md（技能包文件）**：
+单个 skill 的载体文件，位于 `<skills 根>/<name>/SKILL.md`。YAML frontmatter 仅取 `name`（必填、kebab-case）与 `description`（必填、一句话、写给 LLM 判断相关性用）两个字段，其余字段一律忽略。正文是纯 markdown 专家指令，**不做 `{{variable}}` 变量替换、不调 `render()`**——skill 的设计哲学是自包含指令，参数化会破坏自包含性。`name` 必须与所在目录名一致，不一致则报错跳过（与 `~/.claude/skills/` 生态惯例对齐，避免"目录名与 frontmatter 名二义"）。
+_Avoid_: 把它和 Koda 的 `PromptTemplate`（支持 `{{variable}}`、走 `render()`）混为一谈——两者形态相似但接入路径与变量语义完全不同。
+
+**Skill directory（skill 目录）**：
+约定式扫描的两个根目录：项目级 `.koda/skills/` 与用户级 `~/.koda/skills/`。每个子目录是一个 skill，子目录名即 skill 名、其下必须有 `SKILL.md`。无需配置声明——目录里有就算（与 `~/.claude/skills/` 生态对齐、与 MCP 双层 `.koda/mcp.json` + `~/.koda/mcp.json` 的"项目级覆盖用户级"先例对齐）。同名 skill 项目级覆盖用户级并记一条 info 日志。与 MCP 配置的"显式 JSON 声明"刻意分叉——skill 是"丢目录即可"的零配置约定。
+
+**SkillRegistry（skill 注册表）**：
+扫描两个 Skill directory、解析 SKILL.md frontmatter、生成 skill 清单文本并维护 `name → SKILL.md 路径`映射的组件（`src/koda/skills/registry.py`），对齐 `MCPRegistry`（启动期发现）与 `ToolRegistry`/`PromptRegistry`/`CommandRegistry`（基类 + 注册表）范式。在进程启动时、首轮 LLM 调用前**扫一次**，进程内不热重载（skill 是静态本地文件、无运行期变化源）。逐个 skill 独立扫描：坏的 SKILL.md（缺字段、name 与目录名不一致、frontmatter 解析失败）跳过并记警告、不拖垮其他（与 MCP "失败 server 不拖垮其他"理念一致）。无 skill 时清单文本为空、`name→路径`映射为空。
+_Avoid_: 把它和 `PromptRegistry` 混淆——SkillRegistry 扫磁盘建映射、PromptRegistry 管内存里的模板对象，两者数据来源与生命周期不同。
+
+**Skill index（skill 清单）**：
+SkillRegistry 生成的、注入 system prompt 的文本，由**一段元指令 + 逐行 `- {name}: {description}`**组成，按 `name` 字母序、无分组无修饰。元指令告诉 LLM "以下是可用 skill、判断与任务相关时调 `read_skill(name)` 读正文"。它始终在 system prompt 里（始终在场），token 成本仅各 skill 的 name+description 之和。无 skill 时整段不注入（连元指令都不出现）——不宣称在场、避免 LLM 盲调。计入 Compaction 的 Token budget（属 system 一部分）但**不参与压缩**——system 每轮重拼、不在 Compactor "被压 Tool turn"范围。
+
+**read_skill（skill 读取工具）**：
+Koda 内置只读工具（`src/koda/tools/read_skill.py`），对齐 `read_file`/`read_resource`（MCP）。参数 `name`（必填、string），返回该 skill 的 SKILL.md 正文 markdown；name 不存在时返回错误文本、不抛异常（与 `read_file` "错误也返回字符串"风格一致）。只读归类：accept-edits / plan 模式下放行、仅 Ask permissions 下确认；只读判定复用 MCP 的 `readonly_judge` 机制（与 `read_resource` 同列进内置只读集合）。仅当 SkillRegistry 扫到至少一个 skill 时才注册进 `ToolRegistry`——无 skill 时不注册、与清单同生同灭（对齐 MCP "无 enabled server 不注册 MCP 工具"）。子 Agent 的工具子集也包含 `read_skill`。
+
+**Skill content（skill 正文）**：
+`read_skill` 返回的 SKILL.md 正文，作为 `tool_result` 进对话历史。与 `read_file` 的返回**同等对待**：计入 Token budget、作为 Tool turn 的一部分**正常参与 Compaction 压缩**、被压成摘要的一部分。不新增"用过哪些 skill"作为 Compaction summary 的保留项——skill 正文可重新 `read_skill` 拉回、非易失，不需特权保留（保持五类摘要定义稳定）。skill 是"怎么做"的方法论（可重新拉）、不是"做了什么"的事实（必须留摘要），这是不给它特权保留的依据。
+
+**SkillSlash command（/skill 命令）**：
+内置 Slash command（`src/koda/commands/builtin.py`），行为对齐 `/mcp`：无参时列出 skill 清单（`CommandResult(action="handled")`、自行打印、不进 LLM），有参时拉取指定 skill 正文后 `CommandResult(action="inject", text=...)` 把正文送进 `loop.run()`。不与 `/plan`、`/implement` 等 command trigger 名冲突（属 ADR 0003 的命名约定约束）。无 skill 时仍注册但无参提示"无可用 skill"——给用户一个不靠 LLM 自主判断的显式查看/调用入口。
+
+**Skill vs MCP vs Prompt（三套能力来源分叉）**：
+Koda 有三套刻意分叉的"能力来源"，各自独立、接入路径不同、不互相吞并：
+- **MCP server**：运行期动态发现的**外部**能力（Tools/Resources/Prompts 三原语），走 MCPClientSession 懒连接、`mcp__{server}__{tool}` 命名。是"外部进程暴露的 callable"。
+- **Prompt**：PromptComposer 拼接的**内部**提示词模板（SystemPrompt/TaskPrompt/ToolPrompt），走 PromptRegistry + `{{variable}}` render。是"拼 prompt 用的可参数化文本块"。
+- **Skill**：约定式扫描的本地 markdown 指令包，走 SkillRegistry + `read_skill` 按需拉取。是"LLM 判断相关时才读的专家方法论"。
+
+三者同名相近却不同物。skill 不注册进 `PromptRegistry`（不走 render）、不注册进 `ToolRegistry` 当 callable（read_skill 是拉取入口、skill 本身不是工具）、不进 MCP 体系（不是外部进程）。这一分叉延续 Koda 已有的"同名不同物"术语传统（Prompt vs MCP Prompt template、Compaction vs Context、Slash command vs command trigger）。详见 ADR 0004。
+_Flagged ambiguity_: "能力/feature"一词在 Koda 里至少指这三套来源之一，必须根据上下文区分；"skill" 也不等于"插件/扩展"，后者暗示可执行代码、skill 是静态指令。
+
 ## Example dialogue
 
 > 开发者：Koda 现在运行在 Plan mode，它想执行一条不在已批准计划里的 `execute` 命令，会怎么样？
@@ -200,3 +243,27 @@ _Flagged ambiguity_: "context" 在 Koda 三个子系统中指代不同东西，�
 > 开发者：那我要是给框架新注册一个叫 `/plan` 的 Slash command 会怎样？
 >
 > 领域专家：会遮蔽 trigger。派发器本地优先、命中即终止，`/plan` 会被你的新命令拦截执行、永远轮不到 prompt 路由，`PLAN_PROMPT` 就加载不到了。所以新增 Slash command 必须避开已占用的 trigger 名——这是分叉带来的唯一约束，靠命名约定维持。
+>
+> 开发者：我想给 Koda 加"专家怎么做某类工作"的指令包，比如"怎么做代码评审""怎么写迁移脚本"。我直接把它写成 TaskPrompt 注册进 PromptRegistry 不就行了？
+>
+> 领域专家：不合适。TaskPrompt 是拼 prompt 用的可参数化文本块、走 `{{variable}}` render、由 PromptRouter 按关键词/命令匹配后自动注入。而你要的是"LLM 判断相关时才读"的固化专家方法论——不该参数化、不该靠关键词猜、不该每次都注入。这是 Skill，是 Koda 的第三套能力来源，和 Prompt、MCP 平级但分叉。走 SkillRegistry 扫目录、`read_skill` 按需拉正文。
+>
+> 开发者：那 skill 清单不也是文本吗？为什么不塞进 PromptRegistry 当个 SystemPrompt？
+>
+> 领域专家：两个原因。第一，PromptRegistry 的 system 是单槽位——后注册的 SystemPrompt 会覆盖 `DEFAULT_SYSTEM_PROMPT`，结构上塞不进去。第二，语义上 skill 清单不是"身份/行为/全局约束"那种 system prompt，而是"有哪些专家可请"的目录。所以清单是拼进 `DEFAULT_SYSTEM_PROMPT.content` 的一部分、不是独立 prompt 类。
+>
+> 开发者：skill 一多，清单不就把 system prompt 撑大了？
+>
+> 领域专家：清单只放每个 skill 的 name + 一句话 description，几十个 skill 也才一两百 token。真正的成本在正文——而正文是 LLM 判断相关时才调 `read_skill` 拉的，不相关就不拉。这就是渐进披露：清单始终在场、正文按需拉取。跟 Compaction 一个思路——都不一次性塞满。
+>
+> 开发者：LLM 拉了某个 skill 的正文进历史，后来历史被压缩了，那个 skill 指令不就丢了吗？要不要在摘要里特别记"用过哪个 skill"？
+>
+> 领域专家：不用。skill 正文是 tool_result、跟 `read_file` 的返回同等对待、被压成摘要的一部分。不新增"用过哪些 skill"作为摘要保留项——因为 skill 随时可以再 `read_skill` 拉回来，是非易失的。要记的是"做了什么"的事实，不是"怎么做"的方法论。方法论重新拉即可。
+>
+> 开发者：子 Agent 也需要查 skill 吗？Compactor 不是说子 Agent 不注入吗？
+>
+> 领域专家：需要，这里和 Compactor 反着来。Compactor 不注入子 Agent，是因为子 Agent 历史结束即丢、给它压缩是白费一次摘要调用。但 skill 不一样——skill 清单 token 成本低、`read_skill` 是只读工具与子 Agent 允许的只读工具同列、子 Agent 干活时同样需要专家方法论。所以子 Agent 也注入清单 + `read_skill`。拉了正文随子 Agent 历史丢不算白拉——正文服务于那个子任务、任务完即足。
+>
+> 开发者：那 skill 跟 MCP server 不都是"给 LLM 加能力"吗？为什么不让 skill 也走 MCP？
+>
+> 领域专家：因为它们是两种东西。MCP server 是运行期动态发现的外部进程、暴露 callable 工具、走懒连接、`mcp__server__tool` 命名。skill 是静态本地 markdown 指令包、不是 callable、不走进程通信、`read_skill` 是拉取入口而非 skill 本身。把 skill 塞进 MCP 等于让一个"读文本文件"的需求背一整套 JSON-RPC 子进程协议，过度且错配。三套来源刻意分叉，详见 ADR 0004。

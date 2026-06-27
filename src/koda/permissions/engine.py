@@ -208,7 +208,7 @@ class PermissionEngine:
         # 黑名单是底线：写入/执行命中路径黑名单直接拒绝；读取命中路径黑名单需确认。
         blacklist_reason = self._matches_blacklist(tool_name, target)
         if blacklist_reason:
-            if tool_name in ("read_file", "search", "read_resource"):
+            if tool_name in ("read_file", "search", "read_resource", "read_skill"):
                 return Decision.CONFIRM, f"敏感路径：{blacklist_reason}"
             return Decision.DENY, f"命中黑名单：{blacklist_reason}"
 
@@ -240,6 +240,11 @@ class PermissionEngine:
             path = args.get("path", args.get("uri", "."))
             if not self._inside_sandbox(path):
                 return Decision.CONFIRM, "越界读取"
+
+        # read_skill 读预扫描注册表数据，name 非文件路径，不走沙箱判定
+        if tool_name == "read_skill":
+            return Decision.ALLOW, ""
+
         # 内置只读工具到此已 ALLOW；未知名/外部工具需确认
         if tool_name in ("read_file", "search", "write_file", "execute", "spawn_agent", "read_resource"):
             return Decision.ALLOW, ""
@@ -251,6 +256,10 @@ class PermissionEngine:
             if self._inside_sandbox(path):
                 return Decision.ALLOW, ""
             return Decision.CONFIRM, "写入项目外路径"
+
+        # read_skill 读预扫描注册表数据，name 非文件路径，不走沙箱判定
+        if tool_name == "read_skill":
+            return Decision.ALLOW, ""
 
         if tool_name in ("read_file", "search", "read_resource"):
             path = args.get("path", args.get("uri", "."))
@@ -274,6 +283,10 @@ class PermissionEngine:
                 return Decision.ALLOW, ""
             return Decision.CONFIRM, "Plan mode 下读取项目外路径"
 
+        # read_skill 读预扫描注册表数据，name 非文件路径，不走沙箱判定
+        if tool_name == "read_skill":
+            return Decision.ALLOW, ""
+
         target = self._target(tool_name, args)
         if self._plan_allows(tool_name, target):
             return Decision.ALLOW, ""
@@ -285,6 +298,8 @@ class PermissionEngine:
     def _target(self, tool_name: str, args: dict) -> str:
         if tool_name in ("read_file", "write_file", "search"):
             return args.get("path", ".")
+        if tool_name == "read_skill":
+            return args.get("name", "")
         if tool_name == "execute":
             return args.get("cmd", "")
         if tool_name == "spawn_agent":
