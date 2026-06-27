@@ -31,11 +31,14 @@ from koda.tui.renderer import RichRenderer
 
 from koda.prompts.loader import load_default_prompts
 from koda.commands import (
-    CommandRegistry, ModeCommand, HelpCommand, McpCommand, SkillCommand,
-    WorktreeCommand, AgentsCommand,
+    CommandRegistry, HelpCommand, ModeSwitchCommand, SkillInvokeCommand,
+    McpPromptInvokeCommand,
 )
 from koda.skills.registry import SkillRegistry
 from koda.tools.read_skill import ReadSkillTool
+from koda.tui.completer import SlashCompleter
+
+from prompt_toolkit import PromptSession
 
 VERSION = "0.1.0"
 
@@ -264,12 +267,40 @@ async def _async_main(args) -> None:
 
     # 组装 slash command 内置命令框架
     commands = CommandRegistry()
-    commands.register(ModeCommand(permission_engine, interactive))
-    commands.register(McpCommand(mcp_registry))
-    commands.register(SkillCommand(skill_registry))
-    commands.register(AgentsCommand(agent_registry))
-    commands.register(WorktreeCommand(worktree_manager))
+
+    # 1) 权限模式命令（最高优先级）
+    for pm in PermissionMode:
+        commands.register(ModeSwitchCommand(pm.value, pm, permission_engine, interactive))
+
+    # 2) MCP prompt 命令（名含 '.', 与 skill/模式名正交）
+    for srv, pname, pdesc in mcp_registry.list_all_prompts():
+        commands.register(McpPromptInvokeCommand(mcp_registry, srv, pname, pdesc))
+
+    # 3) Skill 命令（最低优先级；与保留名冲突跳过+警告）
+    RESERVED = {"ask", "plan", "accept-edits", "bypass", "help"}
+    for sname in skill_registry.names:
+        if sname in RESERVED:
+            print(f"警告：skill '{sname}' 与保留命令冲突，跳过其 slash 注册。", file=sys.stderr)
+            continue
+        commands.register(SkillInvokeCommand(skill_registry, sname, skill_registry.get_description(sname)))
+
     commands.register(HelpCommand(commands))
+
+    # 诊断：启动时打印已注册 slash 命令概况到 stderr
+    _skill_names = [n for n in skill_registry.names if n not in RESERVED]
+    print(
+        f"[slash] 已注册 {len(commands.list_commands())} 个命令 | "
+        f"模式 4 + mcp prompts {sum(1 for _ in mcp_registry.list_all_prompts())} + "
+        f"skills {len(_skill_names)} {sorted(_skill_names)} | "
+        f"cwd={Path.cwd()!s}",
+        file=sys.stderr,
+    )
+
+    # 创建 prompt_toolkit PromptSession（挂载 SlashCompleter）
+    session = PromptSession(
+        completer=SlashCompleter(commands),
+        complete_while_typing=True,
+    )
 
     try:
         if args.prompt:
@@ -280,7 +311,7 @@ async def _async_main(args) -> None:
         print(f"Koda2 v{VERSION} ({provider_name}) — 输入 'quit' 退出，/help 查看命令。")
         while True:
             try:
-                user_input = input("\n> ")
+                user_input = await session.prompt_async("\n> ")
             except (EOFError, KeyboardInterrupt):
                 print()
                 break

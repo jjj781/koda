@@ -4,7 +4,9 @@ from pathlib import Path
 
 from koda.commands.base import Command, CommandResult
 from koda.commands.registry import CommandRegistry
-from koda.commands.builtin import ModeCommand, HelpCommand, McpCommand, SkillCommand
+from koda.commands.builtin import (
+    HelpCommand, ModeSwitchCommand, SkillInvokeCommand, McpPromptInvokeCommand,
+)
 from koda.mcp import MCPConnectionError
 from koda.permissions import PermissionMode
 
@@ -122,25 +124,14 @@ async def test_dispatch_no_args(registry):
 
 
 # ---------------------------------------------------------------------------
-# ModeCommand
+# ModeSwitchCommand
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_mode_no_args_prints_usage(capsys):
+async def test_mode_switch_bypass_prints(capsys):
     engine = FakePermissionEngine()
-    cmd = ModeCommand(engine, interactive=True)
+    cmd = ModeSwitchCommand("bypass", PermissionMode.BYPASS, engine, interactive=True)
     result = await cmd.execute("")
-    out = capsys.readouterr().out
-    assert result.action == "handled"
-    assert "用法" in out
-    assert engine.switched_to is None
-
-
-@pytest.mark.asyncio
-async def test_mode_valid_switch(capsys):
-    engine = FakePermissionEngine()
-    cmd = ModeCommand(engine, interactive=True)
-    result = await cmd.execute("bypass")
     out = capsys.readouterr().out
     assert result.action == "handled"
     assert engine.switched_to == PermissionMode.BYPASS
@@ -148,32 +139,28 @@ async def test_mode_valid_switch(capsys):
 
 
 @pytest.mark.asyncio
-async def test_mode_invalid_mode_prints_error(capsys):
+async def test_mode_switch_accept_edits(capsys):
     engine = FakePermissionEngine()
-    cmd = ModeCommand(engine, interactive=True)
-    result = await cmd.execute("badmode")
-    out = capsys.readouterr().out
+    cmd = ModeSwitchCommand("accept-edits", PermissionMode.ACCEPT_EDITS, engine, interactive=True)
+    result = await cmd.execute("")
     assert result.action == "handled"
-    assert "错误" in out
-    assert engine.switched_to is None
+    assert engine.switched_to == PermissionMode.ACCEPT_EDITS
 
 
 @pytest.mark.asyncio
-async def test_mode_non_interactive_blocks_ask(capsys):
+async def test_mode_switch_plan_interactive(capsys):
     engine = FakePermissionEngine()
-    cmd = ModeCommand(engine, interactive=False)
-    result = await cmd.execute("ask")
-    out = capsys.readouterr().out
+    cmd = ModeSwitchCommand("plan", PermissionMode.PLAN, engine, interactive=True)
+    result = await cmd.execute("")
     assert result.action == "handled"
-    assert "非交互" in out
-    assert engine.switched_to is None
+    assert engine.switched_to == PermissionMode.PLAN
 
 
 @pytest.mark.asyncio
-async def test_mode_non_interactive_blocks_plan(capsys):
+async def test_mode_switch_non_interactive_blocks_ask(capsys):
     engine = FakePermissionEngine()
-    cmd = ModeCommand(engine, interactive=False)
-    result = await cmd.execute("plan")
+    cmd = ModeSwitchCommand("ask", PermissionMode.ASK, engine, interactive=False)
+    result = await cmd.execute("")
     out = capsys.readouterr().out
     assert result.action == "handled"
     assert "非交互" in out
@@ -181,12 +168,32 @@ async def test_mode_non_interactive_blocks_plan(capsys):
 
 
 @pytest.mark.asyncio
-async def test_mode_non_interactive_allows_bypass(capsys):
+async def test_mode_switch_non_interactive_blocks_plan(capsys):
     engine = FakePermissionEngine()
-    cmd = ModeCommand(engine, interactive=False)
-    result = await cmd.execute("bypass")
+    cmd = ModeSwitchCommand("plan", PermissionMode.PLAN, engine, interactive=False)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "非交互" in out
+    assert engine.switched_to is None
+
+
+@pytest.mark.asyncio
+async def test_mode_switch_non_interactive_allows_bypass(capsys):
+    engine = FakePermissionEngine()
+    cmd = ModeSwitchCommand("bypass", PermissionMode.BYPASS, engine, interactive=False)
+    result = await cmd.execute("")
     assert result.action == "handled"
     assert engine.switched_to == PermissionMode.BYPASS
+
+
+@pytest.mark.asyncio
+async def test_mode_switch_non_interactive_allows_accept_edits(capsys):
+    engine = FakePermissionEngine()
+    cmd = ModeSwitchCommand("accept-edits", PermissionMode.ACCEPT_EDITS, engine, interactive=False)
+    result = await cmd.execute("")
+    assert result.action == "handled"
+    assert engine.switched_to == PermissionMode.ACCEPT_EDITS
 
 
 # ---------------------------------------------------------------------------
@@ -204,15 +211,12 @@ async def test_help_lists_commands(capsys):
     assert result.action == "handled"
     assert "handled" in out
     assert "inject" in out
-    assert "/plan" not in out
-    assert "/implement" not in out
 
 
 @pytest.mark.asyncio
 async def test_help_circular_ref_works(capsys):
     """HelpCommand 注入 registry 自身引用，运行期 list 应正确。"""
     registry = CommandRegistry()
-    # 先注册 HelpCommand（它持有 registry 引用），再注册其他命令
     help_cmd = HelpCommand(registry)
     registry.register(help_cmd)
     registry.register(FakeHandledCommand())
@@ -220,89 +224,80 @@ async def test_help_circular_ref_works(capsys):
     out = capsys.readouterr().out
     assert result.action == "handled"
     assert "handled" in out
-    assert "help" in out  # 自己也在列表中
+    assert "help" in out
 
 
 @pytest.mark.asyncio
 async def test_help_alignment_preserved(capsys):
-    """/help 用裸 print 对齐命令清单，对齐空格应保留（不被 markdown 折叠）。"""
     registry = CommandRegistry()
-    registry.register(FakeHandledCommand())    # name 长 7
-    registry.register(FakeInjectCommand())     # name 长 7
+    registry.register(FakeHandledCommand())
+    registry.register(FakeInjectCommand())
     await HelpCommand(registry).execute("")
     out = capsys.readouterr().out
     lines = [ln for ln in out.splitlines() if ln.startswith("  /")]
-    # /handled 后应填充到 16 字符宽再接 description，即含连续对齐空格
     handled_line = next(ln for ln in lines if "handled" in ln)
-    # "/handled" 8 字符 + 填充到 <16 = 至少 8 个连续空格才接 description
     assert "A command that handles" in handled_line
     assert "/handled" + " " * 8 in handled_line
 
 
 # ---------------------------------------------------------------------------
-# McpCommand
+# McpPromptInvokeCommand
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_mcp_no_args_no_prompts(capsys):
-    mcp = FakeMCPRegistry(prompts=[])
-    cmd = McpCommand(mcp)
-    result = await cmd.execute("")
-    out = capsys.readouterr().out
-    assert result.action == "handled"
-    assert "暂无" in out
-
-
-@pytest.mark.asyncio
-async def test_mcp_no_args_lists_prompts(capsys):
-    mcp = FakeMCPRegistry(prompts=[
-        ("gh", "create_pr", "Create a pull request"),
-        ("db", "query", None),
-    ])
-    cmd = McpCommand(mcp)
-    result = await cmd.execute("")
-    out = capsys.readouterr().out
-    assert result.action == "handled"
-    assert "gh.create_pr" in out
-    assert "Create a pull request" in out
-    assert "db.query" in out
-
-
-@pytest.mark.asyncio
-async def test_mcp_call_prompt_injects():
+async def test_mcp_prompt_injects():
     mcp = FakeMCPRegistry()
-    cmd = McpCommand(mcp)
-    result = await cmd.execute("gh.create_pr title=fix")
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr", "Create a pull request")
+    result = await cmd.execute("title=fix")
     assert result.action == "inject"
     assert "gh.create_pr" in result.text
 
 
 @pytest.mark.asyncio
-async def test_mcp_call_prompt_no_dot_prints_error(capsys):
+async def test_mcp_prompt_no_args_injects():
     mcp = FakeMCPRegistry()
-    cmd = McpCommand(mcp)
-    result = await cmd.execute("invalid_prompt_ref")
-    out = capsys.readouterr().out
-    assert result.action == "handled"
-    assert "错误" in out
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr")
+    result = await cmd.execute("")
+    assert result.action == "inject"
+    assert "gh.create_pr" in result.text
 
 
 @pytest.mark.asyncio
-async def test_mcp_call_prompt_connection_error_handled(capsys):
+async def test_mcp_prompt_connection_error(capsys):
     mcp = FakeMCPRegistry(get_prompt_side_effect=MCPConnectionError("gh", "连接失败"))
-    cmd = McpCommand(mcp)
-    result = await cmd.execute("gh.create_pr")
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr")
+    result = await cmd.execute("")
     out = capsys.readouterr().out
     assert result.action == "handled"
     assert "连接失败" in out
 
 
+@pytest.mark.asyncio
+async def test_mcp_prompt_name_format():
+    mcp = FakeMCPRegistry()
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr")
+    assert cmd.name == "gh.create_pr"
+
+
+@pytest.mark.asyncio
+async def test_mcp_prompt_default_description():
+    mcp = FakeMCPRegistry()
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr")
+    assert "gh.create_pr" in cmd.description
+
+
+@pytest.mark.asyncio
+async def test_mcp_prompt_custom_description():
+    mcp = FakeMCPRegistry()
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr", "Create PR")
+    assert cmd.description == "Create PR"
+
+
 # ---------------------------------------------------------------------------
-# SkillCommand 测试
+# SkillInvokeCommand
 # ---------------------------------------------------------------------------
 
 def _make_skill_registry(tmp_path: Path, skills: dict[str, str] | None = None):
-    """在 tmp_path 里构造一个包含指定 skills 的 SkillRegistry。"""
     from koda.skills.registry import SkillRegistry
     if skills:
         for name, desc in skills.items():
@@ -316,41 +311,103 @@ def _make_skill_registry(tmp_path: Path, skills: dict[str, str] | None = None):
 
 
 @pytest.mark.asyncio
-async def test_skill_no_args_no_skills_prints_empty(tmp_path: Path, capsys):
-    reg = _make_skill_registry(tmp_path)
-    cmd = SkillCommand(reg)
-    result = await cmd.execute("")
-    out = capsys.readouterr().out
-    assert result.action == "handled"
-    assert "暂无可用" in out
-
-
-@pytest.mark.asyncio
-async def test_skill_no_args_lists_skills(tmp_path: Path, capsys):
-    reg = _make_skill_registry(tmp_path, {"code-review": "怎么做代码评审"})
-    cmd = SkillCommand(reg)
-    result = await cmd.execute("")
-    out = capsys.readouterr().out
-    assert result.action == "handled"
-    assert "code-review" in out
-    assert "怎么做代码评审" in out
-
-
-@pytest.mark.asyncio
-async def test_skill_read_existing_returns_inject(tmp_path: Path):
+async def test_skill_invoke_injects(tmp_path: Path):
     reg = _make_skill_registry(tmp_path, {"demo": "示例描述"})
-    cmd = SkillCommand(reg)
-    result = await cmd.execute("demo")
+    cmd = SkillInvokeCommand(reg, "demo", "示例描述")
+    result = await cmd.execute("")
     assert result.action == "inject"
     assert "body of demo" in result.text
 
 
 @pytest.mark.asyncio
-async def test_skill_read_unknown_prints_error(tmp_path: Path, capsys):
+async def test_skill_invoke_unknown_prints_error(tmp_path: Path, capsys):
     reg = _make_skill_registry(tmp_path)
-    cmd = SkillCommand(reg)
-    result = await cmd.execute("nonexistent")
+    cmd = SkillInvokeCommand(reg, "nonexistent", "no such skill")
+    result = await cmd.execute("")
     out = capsys.readouterr().out
     assert result.action == "handled"
     assert "错误" in out
     assert "nonexistent" in out
+
+
+@pytest.mark.asyncio
+async def test_skill_invoke_name_set(tmp_path: Path):
+    reg = _make_skill_registry(tmp_path, {"code-review": "怎么做代码评审"})
+    cmd = SkillInvokeCommand(reg, "code-review", "怎么做代码评审")
+    assert cmd.name == "code-review"
+    assert cmd.description == "怎么做代码评审"
+
+
+# ---------------------------------------------------------------------------
+# SlashCompleter
+# ---------------------------------------------------------------------------
+
+from koda.tui.completer import SlashCompleter
+from prompt_toolkit.document import Document
+
+
+def test_completer_slash_triggers(registry):
+    """以 '/' 起始时应给出候选。"""
+    registry.register(FakeHandledCommand())
+    registry.register(FakeInjectCommand())
+    completer = SlashCompleter(registry)
+    doc = Document("/h", 2)
+    completions = list(completer.get_completions(doc, None))
+    names = [c.display[0][1] for c in completions]
+    assert "handled" in names
+    assert "help" not in names  # help 未注册到 registry
+
+
+def test_completer_non_slash_returns_empty(registry):
+    registry.register(FakeHandledCommand())
+    completer = SlashCompleter(registry)
+    doc = Document("hello", 5)
+    assert list(completer.get_completions(doc, None)) == []
+
+
+def test_completer_prefix_filtering(registry):
+    registry.register(FakeHandledCommand())
+    registry.register(FakeInjectCommand())
+    completer = SlashCompleter(registry)
+    doc = Document("/in", 3)
+    completions = list(completer.get_completions(doc, None))
+    names = [c.display[0][1] for c in completions]
+    assert "inject" in names
+    assert "handled" not in names
+
+
+def test_completer_meta_has_description(registry):
+    registry.register(FakeHandledCommand())
+    completer = SlashCompleter(registry)
+    doc = Document("/", 1)
+    completions = list(completer.get_completions(doc, None))
+    handled = next(c for c in completions if c.display[0][1] == "handled")
+    assert "A command that handles" in handled.display_meta[0][1]
+
+
+def test_completer_args_no_completions(registry):
+    """已进入参数段（含空格）不补全。"""
+    registry.register(FakeHandledCommand())
+    completer = SlashCompleter(registry)
+    doc = Document("/handled arg", 12)
+    assert list(completer.get_completions(doc, None)) == []
+
+
+def test_completer_dot_in_name_supported(registry):
+    """server.prompt 形式命令名可正常补全。"""
+    mcp = FakeMCPRegistry()
+    cmd = McpPromptInvokeCommand(mcp, "gh", "create_pr", "Create PR")
+    registry.register(cmd)
+    completer = SlashCompleter(registry)
+    doc = Document("/gh.", 4)
+    completions = list(completer.get_completions(doc, None))
+    assert any(c.display[0][1] == "gh.create_pr" for c in completions)
+
+
+def test_completer_start_position_replaces_full_text(registry):
+    registry.register(FakeHandledCommand())
+    completer = SlashCompleter(registry)
+    doc = Document("/ha", 3)
+    completions = list(completer.get_completions(doc, None))
+    handled = next(c for c in completions if c.display[0][1] == "handled")
+    assert handled.start_position == -3  # 替换 "/ha" 3 个字符

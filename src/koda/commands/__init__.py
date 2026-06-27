@@ -2,18 +2,18 @@
 from koda.commands.base import Command, CommandResult
 from koda.commands.registry import CommandRegistry
 from koda.commands.builtin import (
-    ModeCommand, HelpCommand, McpCommand, SkillCommand, WorktreeCommand,
-    AgentsCommand,
+    HelpCommand,
+    ModeSwitchCommand,
+    SkillInvokeCommand,
+    McpPromptInvokeCommand,
 )
 
 __all__ = [
     "Command",
     "CommandResult",
     "CommandRegistry",
-    "ModeCommand",
     "HelpCommand",
-    "McpCommand",
-    "SkillCommand",
-    "WorktreeCommand",
-    "AgentsCommand",
+    "ModeSwitchCommand",
+    "SkillInvokeCommand",
+    "McpPromptInvokeCommand",
 ]
