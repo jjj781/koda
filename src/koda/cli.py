@@ -32,7 +32,7 @@ from koda.tui.renderer import RichRenderer
 from koda.prompts.loader import load_default_prompts
 from koda.commands import (
     CommandRegistry, HelpCommand, ModeSwitchCommand, SkillInvokeCommand,
-    McpPromptInvokeCommand,
+    McpPromptInvokeCommand, CompactCommand, ClearCommand, ReviewCommand,
 )
 from koda.skills.registry import SkillRegistry
 from koda.tools.read_skill import ReadSkillTool
@@ -277,7 +277,8 @@ async def _async_main(args) -> None:
         commands.register(McpPromptInvokeCommand(mcp_registry, srv, pname, pdesc))
 
     # 3) Skill 命令（最低优先级；与保留名冲突跳过+警告）
-    RESERVED = {"ask", "plan", "accept-edits", "bypass", "help"}
+    RESERVED = {"ask", "plan", "accept-edits", "bypass", "help",
+                "compact", "clear", "review"}
     for sname in skill_registry.names:
         if sname in RESERVED:
             print(f"警告：skill '{sname}' 与保留命令冲突，跳过其 slash 注册。", file=sys.stderr)
@@ -285,6 +286,11 @@ async def _async_main(args) -> None:
         commands.register(SkillInvokeCommand(skill_registry, sname, skill_registry.get_description(sname)))
 
     commands.register(HelpCommand(commands))
+
+    # 4) compact / clear / review（会话管理 + 代码审查，Skill 之后注册）
+    commands.register(CompactCommand(loop, compactor, token_counter, tools))
+    commands.register(ClearCommand(loop))
+    commands.register(ReviewCommand(Path.cwd()))
 
     # 诊断：启动时打印已注册 slash 命令概况到 stderr
     _skill_names = [n for n in skill_registry.names if n not in RESERVED]

@@ -1,11 +1,13 @@
 """Slash command 框架测试。"""
 import pytest
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 from koda.commands.base import Command, CommandResult
 from koda.commands.registry import CommandRegistry
 from koda.commands.builtin import (
     HelpCommand, ModeSwitchCommand, SkillInvokeCommand, McpPromptInvokeCommand,
+    CompactCommand, ClearCommand, ReviewCommand,
 )
 from koda.mcp import MCPConnectionError
 from koda.permissions import PermissionMode
@@ -411,3 +413,145 @@ def test_completer_start_position_replaces_full_text(registry):
     completions = list(completer.get_completions(doc, None))
     handled = next(c for c in completions if c.display[0][1] == "handled")
     assert handled.start_position == -3  # 替换 "/ha" 3 个字符
+
+
+# ---------------------------------------------------------------------------
+# CompactCommand
+# ---------------------------------------------------------------------------
+
+class FakeLoop:
+    def __init__(self, messages=None):
+        self.messages = messages or []
+
+
+class FakeTokenCounter:
+    def count_messages(self, messages):
+        return len(messages) * 100
+
+
+class FakeCompactor:
+    def __init__(self):
+        self.last_force = None
+
+    async def maybe_compress(self, messages, schemas, force=False):
+        self.last_force = force
+
+
+class FakeTools:
+    def get_schemas(self):
+        return [{"name": "test_tool"}]
+
+
+@pytest.mark.asyncio
+async def test_compact_calls_force(capsys):
+    loop = FakeLoop(["m1", "m2"])
+    compactor = FakeCompactor()
+    counter = FakeTokenCounter()
+    tools = FakeTools()
+    cmd = CompactCommand(loop, compactor, counter, tools)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert compactor.last_force is True
+    assert "压缩完成" in out
+
+
+@pytest.mark.asyncio
+async def test_compact_no_compactor(capsys):
+    cmd = CompactCommand(FakeLoop(), None, FakeTokenCounter(), FakeTools())
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "未配置" in out
+
+
+@pytest.mark.asyncio
+async def test_compact_name_and_description():
+    cmd = CompactCommand(FakeLoop(), FakeCompactor(), FakeTokenCounter(), FakeTools())
+    assert cmd.name == "compact"
+    assert "压缩" in cmd.description
+
+
+# ---------------------------------------------------------------------------
+# ClearCommand
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_clear_empties_messages(capsys):
+    loop = FakeLoop(["m1", "m2", "m3"])
+    cmd = ClearCommand(loop)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert loop.messages == []
+    assert "已清空" in out
+
+
+@pytest.mark.asyncio
+async def test_clear_empty_already(capsys):
+    loop = FakeLoop()
+    cmd = ClearCommand(loop)
+    result = await cmd.execute("")
+    assert result.action == "handled"
+    assert loop.messages == []
+
+
+@pytest.mark.asyncio
+async def test_clear_name_and_description():
+    cmd = ClearCommand(FakeLoop())
+    assert cmd.name == "clear"
+    assert "清空" in cmd.description
+
+
+# ---------------------------------------------------------------------------
+# ReviewCommand
+# ---------------------------------------------------------------------------
+
+def _init_git_repo(path: Path) -> None:
+    """在 path 下初始化 git 仓库并做一次初始提交。"""
+    import subprocess
+    subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=path, check=True, capture_output=True)
+    (path / "f.txt").write_text("original", encoding="utf-8")
+    subprocess.run(["git", "add", "f.txt"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=path, check=True, capture_output=True)
+
+
+@pytest.mark.asyncio
+async def test_review_injects_diff(tmp_path: Path):
+    _init_git_repo(tmp_path)
+    (tmp_path / "f.txt").write_text("changed", encoding="utf-8")
+    cmd = ReviewCommand(tmp_path)
+    result = await cmd.execute("")
+    assert result.action == "inject"
+    assert "```diff" in result.text
+    assert "changed" in result.text
+
+
+@pytest.mark.asyncio
+async def test_review_no_changes(tmp_path: Path, capsys):
+    _init_git_repo(tmp_path)
+    cmd = ReviewCommand(tmp_path)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "无未提交改动" in out
+
+
+@pytest.mark.asyncio
+async def test_review_name_and_description(tmp_path: Path):
+    cmd = ReviewCommand(tmp_path)
+    assert cmd.name == "review"
+    assert "git diff" in cmd.description
+
+
+@pytest.mark.asyncio
+async def test_review_git_not_found(tmp_path: Path, capsys, monkeypatch):
+    """git 不存在时优雅降级。"""
+    monkeypatch.setattr("subprocess.run", MagicMock(side_effect=FileNotFoundError))
+    cmd = ReviewCommand(tmp_path)
+    result = await cmd.execute("")
+    out = capsys.readouterr().out
+    assert result.action == "handled"
+    assert "未找到 git" in out

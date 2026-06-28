@@ -1,4 +1,7 @@
 """内置 Slash 命令：help + 模式/skill/MCP prompt 动态命令子类。"""
+import subprocess
+from pathlib import Path
+
 from koda.commands.base import Command, CommandResult
 from koda.mcp import MCPConnectionError
 from koda.permissions import PermissionMode
@@ -87,3 +90,72 @@ class HelpCommand(Command):
         for cmd in self._registry.list_commands():
             print(f"  /{cmd.name:<16} {cmd.description}")
         return CommandResult(action="handled")
+
+
+class CompactCommand(Command):
+    """强制压缩对话历史为摘要。"""
+
+    def __init__(self, loop, compactor, token_counter, tools_registry) -> None:
+        self.name = "compact"
+        self.description = "强制压缩对话历史为摘要"
+        self._loop = loop
+        self._compactor = compactor
+        self._counter = token_counter
+        self._tools = tools_registry
+
+    async def execute(self, args: str) -> CommandResult:
+        if self._compactor is None:
+            print("压缩器未配置，无法执行 /compact。")
+            return CommandResult(action="handled")
+        schemas = self._tools.get_schemas() if self._tools else []
+        before = self._counter.count_messages(self._loop.messages)
+        await self._compactor.maybe_compress(self._loop.messages, schemas, force=True)
+        after = self._counter.count_messages(self._loop.messages)
+        print(f"压缩完成：{before} -> {after} token（{before - after} 已释放）")
+        return CommandResult(action="handled")
+
+
+class ClearCommand(Command):
+    """清空对话历史。"""
+
+    def __init__(self, loop) -> None:
+        self.name = "clear"
+        self.description = "清空对话历史"
+        self._loop = loop
+
+    async def execute(self, args: str) -> CommandResult:
+        self._loop.messages = []
+        print("已清空对话历史。")
+        return CommandResult(action="handled")
+
+
+class ReviewCommand(Command):
+    """取工作区 vs HEAD 的 git diff，拼成审查指令注入 LLM。"""
+
+    def __init__(self, cwd: Path) -> None:
+        self.name = "review"
+        self.description = "审查工作区未提交改动（git diff HEAD）"
+        self._cwd = cwd
+
+    async def execute(self, args: str) -> CommandResult:
+        try:
+            result = subprocess.run(
+                ["git", "diff", "HEAD"],
+                cwd=self._cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            print("错误：未找到 git，无法运行 /review。")
+            return CommandResult(action="handled")
+        diff = result.stdout
+        if not diff.strip():
+            print("工作区相对 HEAD 无未提交改动。")
+            return CommandResult(action="handled")
+        text = (
+            "请审查以下 git diff 改动，指出潜在 bug、风险点与可改进处，"
+            "按文件分组给出简短意见：\n\n"
+            "```diff\n" + diff + "\n```"
+        )
+        return CommandResult(action="inject", text=text)

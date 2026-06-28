@@ -6,6 +6,9 @@ from koda.commands.builtin import (
     ModeSwitchCommand,
     SkillInvokeCommand,
     McpPromptInvokeCommand,
+    CompactCommand,
+    ClearCommand,
+    ReviewCommand,
 )
 
 __all__ = [
@@ -16,4 +19,7 @@ __all__ = [
     "ModeSwitchCommand",
     "SkillInvokeCommand",
     "McpPromptInvokeCommand",
+    "CompactCommand",
+    "ClearCommand",
+    "ReviewCommand",
 ]

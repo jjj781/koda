@@ -37,16 +37,18 @@ class Compactor:
         self._renderer = renderer
 
     async def maybe_compress(
-        self, messages: list[Message], tools_schemas: list[dict]
+        self, messages: list[Message], tools_schemas: list[dict],
+        force: bool = False,
     ) -> None:
         """原地压缩 messages：超过低水位时压缩最旧 Tool turn，回落到高水位以下。
 
         压缩逻辑：
         1. 计算总 token（system + messages + tools schema）
-        2. 未达低水位则直接返回
+        2. 未达低水位则直接返回（force=True 时跳过此检查）
         3. 从最旧开始取 Tool turn，直到压掉后总 token <= 高水位 * 窗口
         4. 调 provider 生成摘要，失败则硬裁降级
         5. 插入单条滚动摘要消息（role=user）
+        force=True 时绕过水位线检查，强制压缩最旧 Tool turn。
         """
         if not messages:
             return
@@ -55,7 +57,7 @@ class Compactor:
         window = self._config.context_window
         low_bound = int(window * self._config.low_watermark)
 
-        if total <= low_bound:
+        if total <= low_bound and not force:
             return
 
         # 找到系统消息（messages[0] 如果是 system）和可压缩区域的起始位置
@@ -86,7 +88,7 @@ class Compactor:
         # 从最旧开始取 turn，直到压掉后降到高水位
         high_bound = int(window * self._config.high_watermark)
         tokens_to_free = total - high_bound
-        if tokens_to_free <= 0:
+        if tokens_to_free <= 0 and not force:
             return
 
         freed = 0
@@ -94,7 +96,7 @@ class Compactor:
         for turn_indices in turns:
             if take_count >= self._config.max_summary_input_turns:
                 break
-            if freed >= tokens_to_free:
+            if freed >= tokens_to_free and not force:
                 break
             turn_msgs = [compressible[i] for i in turn_indices]
             freed += self._counter.count_messages(turn_msgs)
